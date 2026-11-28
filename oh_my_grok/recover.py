@@ -303,7 +303,14 @@ def recover_from_tree(paths: Paths, tree: Path, *, check: bool) -> int:
     if remote_health != "ok" or remote_events is None:
         print("snapshot database failed integrity_check", file=sys.stderr)
         return EXIT_VERIFY
-    local_health, local_events = inspect_database(paths.db_path)
+    # A read-only open of a WAL database still creates -wal/-shm beside the file
+    # (https://www.sqlite.org/wal.html). immutable=1 skips those files but also
+    # ignores the WAL (https://www.sqlite.org/uri.html#uriimmutable). --check
+    # therefore inspects a private copy under /tmp.
+    if check:
+        local_health, local_events = _inspect_home_copy(paths.db_path)
+    else:
+        local_health, local_events = inspect_database(paths.db_path)
     try:
         action = decide(local_health, local_events, remote_events, version)
     except (IntegrityError_, OmgError):
@@ -329,6 +336,29 @@ def recover_from_tree(paths: Paths, tree: Path, *, check: bool) -> int:
         return EXIT_VERIFY
     _emit({"action": "restored", "relation": "restore", "schema": version})
     return EXIT_OK
+
+
+def _inspect_home_copy(source: Path) -> tuple[str, list[dict[str, Any]] | None]:
+    """Inspect ``source`` without creating ``-wal`` or ``-shm`` next to it."""
+    if source.is_symlink():
+        return "corrupt", None
+    if not source.exists():
+        return "missing", None
+    temporary = Path(tempfile.mkdtemp(prefix="omg-check-db-", dir="/tmp"))
+    try:
+        dest = temporary / source.name
+        for suffix in ("", "-wal", "-shm"):
+            src = Path(str(source) + suffix)
+            if not src.exists() and not src.is_symlink():
+                continue
+            if src.is_symlink() or not src.is_file():
+                return "corrupt", None
+            target = Path(str(dest) + suffix)
+            target.write_bytes(src.read_bytes())
+            os.chmod(target, 0o600)
+        return inspect_database(dest)
+    finally:
+        shutil.rmtree(temporary, ignore_errors=True)
 
 
 def _classified_backup_failure(exc: BackupFailed) -> int | None:
@@ -372,7 +402,8 @@ def run_recover(*, check: bool = False, runner: Runner | None = None, now: float
         print("OMG_RESTIC_PASSWORD is not set", file=sys.stderr)
         return EXIT_USAGE
     paths = get_paths()
-    # --check must not open the database read-write: that creates omg.sqlite3-wal and -shm.
+    # --check never opens the home database. A read-only open still creates the WAL
+    # sidecars, so the local inspect uses a copy under /tmp.
     conn = None if check else _lock_connection(paths)
     try:
         return _run_recover(paths, conn, check=check, runner=runner, now=now, hostname=hostname,

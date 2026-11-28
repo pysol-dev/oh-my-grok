@@ -1604,6 +1604,19 @@ def test_wrong_restic_password_exits_13(omg_home, tmp_path, monkeypatch):
     assert code == restic_backup.EXIT_PASSWORD
 
 
+def _home_files(root: Path) -> dict[str, bytes]:
+    found = {}
+    for path in sorted(root.rglob("*")):
+        rel = str(path.relative_to(root))
+        if path.is_symlink():
+            found[rel] = b"symlink:" + os.readlink(path).encode()
+        elif path.is_file():
+            found[rel] = path.read_bytes()
+        else:
+            found[rel] = b"dir"
+    return found
+
+
 def test_check_does_not_create_sqlite_sidecars(omg_home, tmp_path, monkeypatch):
     monkeypatch.setenv("OMG_RESTIC_PASSWORD", PASSWORD)
     repo = tmp_path / "repo"
@@ -1611,6 +1624,9 @@ def test_check_does_not_create_sqlite_sidecars(omg_home, tmp_path, monkeypatch):
     (repo / "config").write_text("{}\n")
     _policy(repo, features={"backup": "off"})
     engine = Engine()
+    _add_event(engine.conn, data="kept")
+    snap = tmp_path / "snap.sqlite3"
+    db.backup(engine.conn, snap)
     paths = engine.paths
     engine.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     engine.close()
@@ -1618,10 +1634,29 @@ def test_check_does_not_create_sqlite_sidecars(omg_home, tmp_path, monkeypatch):
         sidecar = Path(str(paths.db_path) + suffix)
         if sidecar.exists():
             sidecar.unlink()
-    restic_backup_recover().run_recover(check=True, runner=_quiet_runner(), hostname="thisbox",
-                                        pid_alive_fn=lambda pid: False)
-    assert not Path(str(paths.db_path) + "-wal").exists()
-    assert not Path(str(paths.db_path) + "-shm").exists()
+
+    def runner(argv, env, timeout):
+        if "restore" in argv:
+            target = Path(argv[argv.index("--target") + 1])
+            tree = _snapshot_tree(tmp_path / "built", snap)
+            for item in tree.rglob("*"):
+                dest = target / item.relative_to(tree)
+                if item.is_dir():
+                    dest.mkdir(parents=True, exist_ok=True)
+                elif not item.is_symlink():
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(item.read_bytes())
+            return CommandResult(0)
+        if "snapshots" in argv:
+            return CommandResult(0, stdout='[{"id":"abc","short_id":"abc"}]\n')
+        return CommandResult(0, stdout="")
+
+    before = _home_files(paths.root)
+    code = restic_backup_recover().run_recover(check=True, runner=runner, hostname="thisbox",
+                                              pid_alive_fn=lambda pid: False)
+    after = _home_files(paths.root)
+    assert code == 0
+    assert after == before
 
 
 def test_password_state_change_is_recorded_within_the_hour(omg_home, tmp_path, monkeypatch):
