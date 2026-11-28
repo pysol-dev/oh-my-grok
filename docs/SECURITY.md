@@ -455,7 +455,7 @@ duties between cooperating agents, not protection against a malicious same-accou
   including the sandbox, language-server git, `restic version`, and pytest, has the variable removed.
   It is not an argument, not a file, and not written under `/workspace` or into events, doctor
   output, or logs. The heartbeat records only `set` or `unset`, and doctor ignores a stale heartbeat.
-  Init and doctor reject a password shorter than 12 characters. Restore accepts any password that opens
+  Init, `omg backup run`, and doctor reject a password shorter than 12 characters. Restore accepts any password that opens
   the repository. The password is not treated as an argument leak when it only occurs inside the
   repository path, the cache directory, the restore target, or the omg home. Putting the password
   itself on argv is exit 17, which is not the check/schema exit 12. A killed backup's private staging

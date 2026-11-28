@@ -236,9 +236,9 @@ def handle_locks(paths: Paths, repo: Path, *, password: str, timeout: float, che
     except BackupFailed as exc:
         if exc.reason == "locked":
             return _wait_for_lock(paths, repo, password=password, timeout=timeout, runner=runner)
-        if exc.exit_code == EXIT_PASSWORD or exc.reason == "password_rejected":
-            print("restic password was rejected", file=sys.stderr)
-            return EXIT_PASSWORD
+        classified = _classified_backup_failure(exc)
+        if classified is not None:
+            return classified
         print(redact(exc.message), file=sys.stderr)
         return EXIT_VERIFY
     kind = classify_locks(locks, now=moment, hostname=host, pid_alive_fn=alive)
@@ -279,7 +279,10 @@ def _wait_for_lock(paths, repo, *, password, timeout, runner, now=None, hostname
     alive = pid_alive if pid_alive_fn is None else pid_alive_fn
     try:
         locks = list_locks(paths, repo, password=password, timeout=timeout, runner=runner)
-    except BackupFailed:
+    except BackupFailed as exc:
+        classified = _classified_backup_failure(exc)
+        if classified is not None:
+            return classified
         print("repository lock is still held after --retry-lock 2m", file=sys.stderr)
         return EXIT_LOCK
     if classify_locks(locks, now=moment, hostname=host, pid_alive_fn=alive) == "wait":
@@ -328,6 +331,23 @@ def recover_from_tree(paths: Paths, tree: Path, *, check: bool) -> int:
     return EXIT_OK
 
 
+def _classified_backup_failure(exc: BackupFailed) -> int | None:
+    """Map a restic failure onto an omg exit code when it is not a failed check.
+
+    Restic 0.19.1 exits 12 for a wrong password. omg keeps 12 for a failed repository
+    check or a newer snapshot schema, and reports a wrong password as 13. A password that
+    would be placed on argv, including inside a lock id, is 17.
+    """
+    restic_code = exc.details.get("exit_code")
+    if exc.reason == "password_in_argv" or exc.exit_code == EXIT_ARGV:
+        print("restic invocation would include the password", file=sys.stderr)
+        return EXIT_ARGV
+    if exc.reason == "password_rejected" or exc.exit_code == EXIT_PASSWORD or restic_code == 12:
+        print("restic password was rejected", file=sys.stderr)
+        return EXIT_PASSWORD
+    return None
+
+
 def _lock_connection(paths: Paths) -> sqlite3.Connection | None:
     """Open the database only when it is already a SQLite file. A corrupt file is not opened."""
     database = paths.db_path
@@ -352,7 +372,8 @@ def run_recover(*, check: bool = False, runner: Runner | None = None, now: float
         print("OMG_RESTIC_PASSWORD is not set", file=sys.stderr)
         return EXIT_USAGE
     paths = get_paths()
-    conn = _lock_connection(paths)
+    # --check must not open the database read-write: that creates omg.sqlite3-wal and -shm.
+    conn = None if check else _lock_connection(paths)
     try:
         return _run_recover(paths, conn, check=check, runner=runner, now=now, hostname=hostname,
                             pid_alive_fn=pid_alive_fn)

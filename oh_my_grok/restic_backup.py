@@ -130,28 +130,29 @@ def require_password() -> str:
 def _password_for(conn: sqlite3.Connection, paths: Paths, *, now: float | None = None) -> str:
     """Like ``require_password``, and record a failure the doctor can see.
 
-    ``password_unset`` is recorded when the password state changes, then at most once an hour.
-    A watchdog tick every minute must not append a new event each time.
+    ``password_unset`` and ``password_short`` are recorded when the password state changes,
+    then at most once an hour while that same state continues. A change from unset to short,
+    or back, is recorded immediately.
     """
     try:
         return require_password()
     except BackupFailed as exc:
-        if exc.reason == "password_unset":
-            _emit_password_unset(conn, paths, time.time() if now is None else now)
-        elif exc.reason == "password_short":
-            _fail(conn, exc.reason)
+        if exc.reason in {"password_unset", "password_short"}:
+            _note_password_failure(conn, paths, time.time() if now is None else now, exc.reason)
         raise
 
 
-def _emit_password_unset(conn: sqlite3.Connection, paths: Paths, now: float) -> None:
+def _note_password_failure(conn: sqlite3.Connection, paths: Paths, now: float, reason: str) -> None:
+    """Record a password failure on each state change, then at most once an hour while it stays."""
     status = load_status(paths)
-    last = status.get("last_password_unset_unix")
-    same = status.get("password_failure") == "password_unset"
+    last = status.get("last_password_failure_unix")
+    same = status.get("password_failure") == reason
     if (same and isinstance(last, (int, float)) and not isinstance(last, bool)
             and now - float(last) < 3600):
         return
-    update_status(paths, last_password_unset_unix=now, password_failure="password_unset")
-    _emit(conn, "backup_failed", reason="password_unset")
+    update_status(paths, last_password_failure_unix=now, password_failure=reason,
+                  last_password_unset_unix=now if reason == "password_unset" else None)
+    _emit(conn, "backup_failed", reason=reason)
 
 
 def repo_path(policy: dict) -> Path | None:
@@ -897,7 +898,8 @@ def _run_backup_locked(conn, paths, repo, password, timeout, moment, runner) -> 
         update_status(paths, last_backup_unix=moment, last_attempt_unix=moment,
                       last_generation=current_generation(conn), pack_size=PACK_MIB,
                       last_schema=meta["schema"], last_failure_reason=None,
-                      password_failure=None, last_password_unset_unix=None)
+                      password_failure=None, last_password_unset_unix=None,
+                      last_password_failure_unix=None)
         return {"ok": True, "skipped": False, "generation": meta["generation"], "schema": meta["schema"],
                 "tags": ["omg", f"gen:{meta['generation']}", f"schema:{meta['schema']}"], "host": HOST}
     finally:
@@ -1221,9 +1223,14 @@ def doctor_report(paths: Paths | None = None, *, now: float | None = None,
             _check("backup_store_size", True, "backup off", "SKIP"),
             _check("backup_password", True, password, "PASS"),
             _check("backup_age", True, "backup off", "SKIP"),
+            _check("backup_staging", True, "backup off", "SKIP"),
         ]
-    reap_stale_staging(paths)
-    checks = []
+    try:
+        reap_stale_staging(paths)
+        staging = _check("backup_staging", True, "no stale staging")
+    except Exception as exc:  # noqa: BLE001 - one cleanup failure must not hide the other rows
+        staging = _check("backup_staging", False, redact(str(exc))[:300])
+    checks = [staging]
     try:
         binary = restic_binary()
     except BackupFailed:

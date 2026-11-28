@@ -250,7 +250,7 @@ watchdog run the schedule below. `omg backup run` writes a snapshot immediately.
 
 The password is `OMG_RESTIC_PASSWORD` in the environment. Restic receives it only as
 `RESTIC_PASSWORD_COMMAND=printenv OMG_RESTIC_PASSWORD`. Do not pass it on argv, do not put it in a file, and
-do not put it under `/workspace`. The value is never printed. `omg backup init` and `omg doctor` reject a
+do not put it under `/workspace`. The value is never printed. `omg backup init`, `omg backup run`, and `omg doctor` reject a
 password shorter than 12 characters. Restore accepts any password that opens the repository, including one
 chosen before that minimum. `hooks.json` is copied into the snapshot as
 raw bytes and encrypted by restic; it is not printed either.
@@ -279,9 +279,10 @@ directory left by a killed backup is removed at the start of a backup, and, when
 each watchdog tick and by `omg doctor`, unless that flock is held. With backup off, doctor and the
 watchdog do not create `state/backup/operation.lock`. The staged database must
 exist and pass `integrity_check` before restic is started. A missing database or a failed integrity
-check records `backup_failed`. A missing password records `backup_failed` when that state changes and
-at most once an hour after that, so a one-minute tick does not append an event every time. Doctor
-still fails while that failure is the latest backup outcome.
+check records `backup_failed`. A missing or too-short password records `backup_failed` when that
+state changes, including a change from unset to short or back within the hour, and then at most once
+an hour while the same state continues. Doctor still fails while that failure is the latest backup
+outcome.
 
 Schedule, when the flag is on: back up if the event generation changed and at least 10 minutes have passed,
 or if 6 hours have passed. Prune once a day. Check once a day. Once a week the check reads a 5 percent
@@ -341,10 +342,13 @@ stream, it is restored and an older schema is migrated forward. If the local str
 local files are kept. Diverged streams exit 11 and nothing is written. A snapshot schema newer than this
 code is refused. A corrupt local database is moved aside, with its `-wal` and `-shm` files, and then the
 snapshot is restored. The restored database is mode 0600. `--check` exits 14 when a restore would be
-required and does not create files in the home. Exit 16 is also the immediate "backup operation in
+required and does not create files in the home, including `omg.sqlite3-wal` and `omg.sqlite3-shm`.
+`--check` opens no writable database connection. Exit 16 is also the immediate "backup operation in
 progress" flock, before any `--retry-lock` wait. Exit 17 means the restic command would have included
-the password. A password that only occurs inside the repository path, the cache directory, the restore
-target, or the omg home is not that failure. Exit 12 remains a failed check or a newer schema. After a
+the password, including when that password is part of a lock id passed to `cat lock`. A password that
+only occurs inside the repository path, the cache directory, the restore target, or the omg home is not
+that failure. Exit 13 is a wrong password. Restic itself exits 12 for a wrong password; omg reports
+that as 13. Exit 12 remains a failed repository check or a newer schema. After a
 real restore the script
 runs `omg watchdog ensure` and `omg doctor` without `OMG_DISABLE_TRANSPORT`.
 

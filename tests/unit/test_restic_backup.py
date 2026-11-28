@@ -1543,6 +1543,134 @@ def test_staging_cleanup_failure_does_not_abort_the_tick(omg_home, tmp_path, mon
     assert beat["restic_password"] == "set"
 
 
+def test_lock_id_containing_the_password_exits_17(omg_home, tmp_path, monkeypatch):
+    monkeypatch.setenv("OMG_RESTIC_PASSWORD", "qqqq")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "config").write_text("{}\n")
+    _policy(repo, features={"backup": "on"})
+
+    def runner(argv, env, timeout):
+        if "list" in argv and "locks" in argv:
+            return CommandResult(0, stdout="aaqqqqzz\n")
+        return CommandResult(0, stdout="{}")
+
+    code = restic_backup_recover().run_recover(runner=runner, hostname="thisbox", pid_alive_fn=lambda pid: False)
+    assert code == restic_backup.EXIT_ARGV
+
+
+def test_wait_for_lock_password_in_argv_exits_17(omg_home, tmp_path, monkeypatch):
+    monkeypatch.setenv("OMG_RESTIC_PASSWORD", "qqqq")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "config").write_text("{}\n")
+    _policy(repo, features={"backup": "on"})
+    lists = {"n": 0}
+
+    def runner(argv, env, timeout):
+        if "list" in argv and "locks" in argv:
+            lists["n"] += 1
+            if lists["n"] == 1:
+                return CommandResult(0, stdout="lockplain\n")
+            return CommandResult(0, stdout="zzqqqqzz\n")
+        if "cat" in argv:
+            body = {"time": _stamp(NOW), "hostname": "otherhost", "pid": 1, "exclusive": True}
+            return CommandResult(0, stdout=json.dumps(body))
+        if "snapshots" in argv:
+            return CommandResult(0, stdout="[]\n")
+        return CommandResult(0, stdout="")
+
+    code = restic_backup_recover().run_recover(runner=runner, now=NOW, hostname="thisbox",
+                                              pid_alive_fn=lambda pid: True)
+    assert code == restic_backup.EXIT_ARGV
+    assert lists["n"] == 2
+
+
+def test_wrong_restic_password_exits_13(omg_home, tmp_path, monkeypatch):
+    restic = Path(__file__).resolve().parents[2] / "tools" / "restic"
+    if not restic.is_file():
+        pytest.skip("restic 0.19.1 is not installed")
+    monkeypatch.setenv("OMG_RESTIC_BIN", str(restic))
+    monkeypatch.setenv("OMG_RESTIC_PASSWORD", PASSWORD)
+    repo = tmp_path / "repo"
+    _policy(repo, features={"backup": "on"}, backup_timeout_seconds=60)
+    engine = Engine()
+    try:
+        restic_backup.init_repo(engine.paths)
+    finally:
+        engine.close()
+    monkeypatch.setenv("OMG_RESTIC_PASSWORD", "wrong-password-value")
+    code = restic_backup_recover().run_recover(hostname="thisbox", pid_alive_fn=lambda pid: False)
+    assert code == restic_backup.EXIT_PASSWORD
+
+
+def test_check_does_not_create_sqlite_sidecars(omg_home, tmp_path, monkeypatch):
+    monkeypatch.setenv("OMG_RESTIC_PASSWORD", PASSWORD)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "config").write_text("{}\n")
+    _policy(repo, features={"backup": "off"})
+    engine = Engine()
+    paths = engine.paths
+    engine.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    engine.close()
+    for suffix in ("-wal", "-shm"):
+        sidecar = Path(str(paths.db_path) + suffix)
+        if sidecar.exists():
+            sidecar.unlink()
+    restic_backup_recover().run_recover(check=True, runner=_quiet_runner(), hostname="thisbox",
+                                        pid_alive_fn=lambda pid: False)
+    assert not Path(str(paths.db_path) + "-wal").exists()
+    assert not Path(str(paths.db_path) + "-shm").exists()
+
+
+def test_password_state_change_is_recorded_within_the_hour(omg_home, tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "config").write_text("{}\n")
+    _policy(repo, features={"backup": "on"})
+    engine = Engine()
+
+    def reasons():
+        return [json.loads(row["data_json"])["reason"] for row in _events(engine.conn)]
+
+    try:
+        monkeypatch.delenv("OMG_RESTIC_PASSWORD", raising=False)
+        watchdog.tick(engine, now=NOW)
+        monkeypatch.setenv("OMG_RESTIC_PASSWORD", "short-pw")
+        watchdog.tick(engine, now=NOW + 60)
+        monkeypatch.delenv("OMG_RESTIC_PASSWORD", raising=False)
+        watchdog.tick(engine, now=NOW + 120)
+        changed = reasons()
+        watchdog.tick(engine, now=NOW + 180)
+        held = reasons()
+    finally:
+        engine.close()
+    assert changed == ["password_unset", "password_short", "password_unset"]
+    assert held == changed
+
+
+def test_staging_reap_failure_is_its_own_doctor_row(omg_home, tmp_path, monkeypatch):
+    monkeypatch.setenv("OMG_RESTIC_PASSWORD", PASSWORD)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "config").write_text("{}\n")
+    _policy(repo, features={"backup": "on"})
+    _heartbeat(get_paths(), "set")
+    restic_backup.update_status(get_paths(), last_backup_unix=NOW, pack_size=4)
+
+    def boom(_paths):
+        raise RuntimeError("reap broke")
+
+    monkeypatch.setattr(restic_backup, "reap_stale_staging", boom)
+    report = doctor_report(get_paths(), now=NOW, runner=_quiet_runner())
+    rows = {item["check"]: item for item in report}
+    assert rows["backup_staging"]["ok"] is False
+    assert "reap broke" in rows["backup_staging"]["detail"]
+    assert rows["backup_repo"]["ok"] is True
+    assert rows["backup_age"]["ok"] is True
+
+
 def _secret_staging(paths: Paths) -> Path:
     root = restic_backup.staging_root(paths)
     if root.is_symlink():
