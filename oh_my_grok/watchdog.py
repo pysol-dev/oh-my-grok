@@ -637,16 +637,40 @@ def _wait(seconds: float, stop: threading.Event, sleep) -> None:
         time.sleep(min(0.2, remaining))
 
 
+def _serve_lock(paths: Paths) -> tuple[InstanceLock | None, dict | None]:
+    """Take the instance lock. A spawned child holds the spawn lock across that acquire.
+
+    ``stop`` uses the same spawn lock while it writes the marker and reads the pidfile. The child
+    therefore either sees the marker and does not serve, or the pidfile is already written before
+    ``stop`` looks, so a successful stop cannot leave this process running.
+    """
+    spawned = os.environ.get(_SPAWN_ENV) == "1"
+    spawn_fd = None
+    try:
+        if spawned:
+            spawn_fd = _open_spawn_lock(paths)
+            fcntl.flock(spawn_fd, fcntl.LOCK_EX)
+            if stop_intended(paths):
+                return None, {"ok": True, "already_running": False, "stopped": True, "pid": None, "ticks": 0}
+        lock = InstanceLock(paths)
+        if not lock.acquire():
+            pid = _read_pid(paths)
+            log.warning("watchdog already running pid=%s", pid)
+            return None, {"ok": True, "already_running": True, "pid": pid, "ticks": 0}
+        return lock, None
+    finally:
+        if spawn_fd is not None:
+            _release_fd(spawn_fd)
+
+
 def serve(paths: Paths | None = None, *, interval: float | None = None, once: bool = False,
           max_ticks: int | None = None, sleep=time.sleep, tick_fn=None) -> dict:
     """Foreground loop. Holds the instance lock until it returns. ``once`` runs a single tick."""
     paths = paths or get_paths()
     paths.ensure()
-    lock = InstanceLock(paths)
-    if not lock.acquire():
-        pid = _read_pid(paths)
-        log.warning("watchdog already running pid=%s", pid)
-        return {"ok": True, "already_running": True, "pid": pid, "ticks": 0}
+    lock, early = _serve_lock(paths)
+    if early is not None or lock is None:
+        return early or {"ok": True, "already_running": False, "pid": None, "ticks": 0}
     stop = threading.Event()
 
     def _on_signal(signum, _frame):

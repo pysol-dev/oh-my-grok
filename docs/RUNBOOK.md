@@ -395,8 +395,10 @@ process. The pytest suite does not start one against this checkout; a test may s
 
 `omg watchdog stop` writes `state/watchdog/stop` before it signals the process, and the command that stopped it
 does not start a new one. Later `omg` commands and MCP connections see the marker and leave it down. `watchdog start`,
-`watchdog ensure`, and a foreground `watchdog run` clear the marker. A daemon that was spawned by autostart does not
-clear the marker itself, so a stop that lands while the child is still starting is not undone.
+`watchdog ensure`, and a foreground `watchdog run` clear the marker. A child started by autostart holds the same
+spawn lock across its stop-marker check and its pidfile write. `stop` holds that lock while it writes the marker
+and reads the pidfile, so a stop that returns success does not leave that child running. `omg restore` does not
+autostart, and it refuses to replace the database while the watchdog is alive.
 
 The flag is `features.watchdog` in the policy file this checkout loads (`config/policy.json`, or `OMG_CONFIG_DIR`).
 It defaults to `off`. Do not commit that file from a live host. Other feature defaults are unchanged.
@@ -474,7 +476,9 @@ Stall-guard, every tick, records a finding for each of these:
 
 - a Hephaestus task in `awaiting_resume` on a job that is not `done`, `failed`, or `cancelled`
 - any other non-terminal task, or a `pending` / `sending` / `retry_wait` dispatch, idle for
-  `stall_guard_stale_seconds` (default 15 minutes) on such a job
+  `stall_guard_stale_seconds` (default 15 minutes) on such a job. A `queued` task whose dependencies
+  have not passed is waiting on purpose and is not an alert. A `working` task with an unexpired lease
+  is not stale.
 - a file directly in `state/logs` whose name contains `live` or `fixture`, whose last result token is `TIMEOUT`,
   and whose mtime is inside `stall_guard_log_window_seconds` (default one day). `watchdog.log` and `hook_serve`
   logs are skipped. A symlink that leaves `state/logs`, or that names `hooks.json`, is not read
@@ -485,11 +489,15 @@ An anomaly is a non-zero `expired_leases`, `uncertain_sends`, `rewakes`, `blocke
 `scheduled` and a quiet flush are not anomalies.
 
 On `on`, a new finding or anomaly POSTs to the Hephaestus hook through `Engine.post_role_hook`, the same outbound
-path bus wakes use. The body is ids, the criterion, and the anomaly counts. Each identity is stored as a
-`stall_guard` event and fires once until its state token changes (task status, dispatch, `updated_at`, log mtime,
-or the anomaly signature). A Hephaestus task that the role-wake path already POSTed for the same dispatch is not
-POSTed a second time. No Hephaestus hook records `no_hook` and does not POST. `shadow` writes the event with
-`shadow: true` and does not POST. There is no separate stall-guard feature flag.
+path bus wakes use. The body is ids, the criterion, and the anomaly counts. Delivery is an accepted response
+(HTTP 2xx). Each identity is stored as a `stall_guard` event and is not sent again while that delivery still
+matches the state token (task status, dispatch, `updated_at`, log mtime, or the anomaly signature). A shadow
+note, a missing hook, or a POST that was not accepted does not count as delivery: the same finding is sent
+once the mode is `on`, the hook exists, and backoff allows it. Failed attempts wait
+`backoff_base_seconds`, doubling until `backoff_cap_seconds`, and stop after `watchdog_wake_cap`. A Hephaestus
+task that the role-wake path already POSTed for the same dispatch is not POSTed a second time. No Hephaestus
+hook records `no_hook` and does not POST. `shadow` writes the event with `shadow: true` and does not POST.
+There is no separate stall-guard feature flag.
 
 The scan does not print or log `state/secrets/hooks.json`. Sending still goes through the existing hook helpers,
 which return booleans and redacted transport results only.

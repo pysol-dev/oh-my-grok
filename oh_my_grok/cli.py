@@ -50,7 +50,8 @@ def _prepare_watchdog(args) -> None:
     fn = getattr(args, "fn", None)
     from . import watchdog
     spawned = os.environ.get("OMG_WATCHDOG_FROM_ENSURE") == "1"
-    if fn is cmd_watchdog_stop:
+    if fn is cmd_watchdog_stop or fn is cmd_restore:
+        # restore must not start a database writer before the operator confirms, or while one is running
         return
     if fn is cmd_watchdog_run and spawned:
         if watchdog.stop_intended():
@@ -324,6 +325,10 @@ def cmd_restore(args) -> int:
     paths = get_paths()
     if not _confirm(f"Restore {args.src} over {paths.db_path}? Stop all omg processes first. Type 'restore': ",
                     "restore"):
+        return EXIT_ABORTED
+    from . import watchdog
+    if watchdog.status(paths)["alive"]:
+        print("refused: stop the watchdog before restore (omg watchdog stop)", file=sys.stderr)
         return EXIT_ABORTED
     if paths.db_path.exists():
         conn = db.connect(paths.db_path)

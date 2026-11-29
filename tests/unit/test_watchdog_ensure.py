@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 
 from oh_my_grok import watchdog
-from oh_my_grok.cli import _prepare_watchdog, cmd_watchdog_run
+from oh_my_grok.cli import _prepare_watchdog, cmd_restore, cmd_watchdog_run
 from oh_my_grok.paths import Paths, get_paths
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -135,6 +135,74 @@ def test_spawned_run_obeys_a_stop_marker_and_foreground_run_clears_it(omg_home, 
     _prepare_watchdog(foreground)
     assert not getattr(foreground, "watchdog_suppressed", False)
     assert not watchdog.stop_intended()
+
+
+def test_spawned_child_does_not_serve_after_stop_wins_the_lock(omg_home, monkeypatch):
+    monkeypatch.setenv("OMG_WATCHDOG_FROM_ENSURE", "1")
+    watchdog.mark_stop_intent()
+    lock, early = watchdog._serve_lock(get_paths())
+    assert lock is None and early is not None and early["stopped"] is True
+    assert watchdog.status()["alive"] is False
+
+
+def test_stop_observes_a_spawned_child_that_is_taking_the_instance_lock(omg_home, monkeypatch):
+    monkeypatch.setenv("OMG_WATCHDOG_FROM_ENSURE", "1")
+    paths = get_paths()
+    paths.ensure()
+    entered = threading.Event()
+    release = threading.Event()
+    real_acquire = watchdog.InstanceLock.acquire
+
+    def slow_acquire(self):
+        entered.set()
+        assert release.wait(2)
+        return real_acquire(self)
+
+    killed = []
+    monkeypatch.setattr(watchdog.InstanceLock, "acquire", slow_acquire)
+    monkeypatch.setattr(watchdog, "_is_watchdog_process", lambda pid: pid == os.getpid())
+    monkeypatch.setattr(os, "kill", lambda pid, sig: killed.append((pid, sig)))
+    holder: dict = {}
+
+    def child():
+        holder["pair"] = watchdog._serve_lock(paths)
+
+    runner = threading.Thread(target=child)
+    runner.start()
+    assert entered.wait(2)
+    stopper = threading.Thread(target=lambda: holder.__setitem__("stop", watchdog.stop(paths, timeout=1.0)))
+    stopper.start()
+    time.sleep(0.15)
+    assert stopper.is_alive()
+    release.set()
+    runner.join(2)
+    stopper.join(3)
+    lock, early = holder["pair"]
+    try:
+        assert early is None and lock is not None
+        assert any(pid == os.getpid() for pid, _sig in killed)
+        assert holder["stop"]["already_stopped"] is False
+    finally:
+        if lock is not None:
+            lock.release()
+
+
+def test_restore_does_not_autostart_and_refuses_a_live_watchdog(omg_home, monkeypatch):
+    from oh_my_grok.cli import EXIT_ABORTED
+    _policy({"watchdog": "on"})
+    spawned = []
+    monkeypatch.setattr(watchdog.subprocess, "Popen", lambda *a, **k: spawned.append(1) or _Proc())
+    _prepare_watchdog(argparse.Namespace(fn=cmd_restore))
+    assert spawned == []
+    paths = get_paths()
+    paths.ensure()
+    lock = watchdog.InstanceLock(paths)
+    assert lock.acquire()
+    try:
+        monkeypatch.setattr("oh_my_grok.cli._confirm", lambda *_a, **_k: True)
+        assert cmd_restore(argparse.Namespace(src=str(paths.db_path), json=False)) == EXIT_ABORTED
+    finally:
+        lock.release()
 
 
 def test_status_starts_the_daemon_and_stop_does_not_restart_it(omg_home):

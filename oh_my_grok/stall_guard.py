@@ -85,30 +85,63 @@ def reconcile_finding(engine: Engine, report: dict | None) -> dict | None:
 
 
 def act(engine: Engine, findings: list[dict], *, now: float, wake: bool) -> dict:
-    """Record each new finding. POST only when ``wake`` is true and Hephaestus has a hook."""
-    counts = {"found": len(findings), "sent": 0, "shadow": 0, "deduped": 0, "no_hook": 0, "covered": 0}
+    """Record each new finding. POST only when ``wake`` is true and Hephaestus has a hook.
+
+    A record counts as delivered only after an accepted (2xx) POST, or when a stall wake already
+    POSTed that same Hephaestus dispatch. Shadow notes, a missing hook, and a rejected or failed
+    POST stay eligible. Failures back off and stop after ``watchdog_wake_cap`` attempts. The same
+    state is not written again while it is still waiting.
+    """
+    policy = load_policy(engine.paths.config_dir)
+    counts = {"found": len(findings), "sent": 0, "shadow": 0, "deduped": 0, "no_hook": 0, "covered": 0,
+              "backoff": 0, "capped": 0}
+    hook = _hephaestus_configured(engine) if wake else False
     for finding in findings:
         previous = _previous(engine, finding["identity"])
-        if previous and previous.get("state") == finding["state"]:
+        same = previous if previous and previous.get("state") == finding["state"] else None
+        if same and same.get("delivered"):
             counts["deduped"] += 1
             continue
         if not wake:
-            _record(engine, finding, now=now, reason="shadow", sent=False, shadow=True)
+            if same and same.get("shadow"):
+                counts["deduped"] += 1
+                continue
+            _record(engine, finding, now=now, reason="shadow", sent=False, delivered=False, shadow=True)
             counts["shadow"] += 1
             continue
         if _covered_by_stall_wake(engine, finding):
-            _record(engine, finding, now=now, reason="covered", sent=False, shadow=False)
+            _record(engine, finding, now=now, reason="covered", sent=False, delivered=True, shadow=False)
             counts["covered"] += 1
             continue
-        if not _hephaestus_configured(engine):
-            _record(engine, finding, now=now, reason="no_hook", sent=False, shadow=False)
+        if not hook:
+            if same and same.get("reason") == "no_hook":
+                counts["deduped"] += 1
+                continue
+            _record(engine, finding, now=now, reason="no_hook", sent=False, delivered=False, shadow=False)
             counts["no_hook"] += 1
             continue
+        attempts = int(same.get("attempts") or 0) if same else 0
+        if same and same.get("reason") == "capped":
+            counts["deduped"] += 1
+            continue
+        if attempts >= int(policy["watchdog_wake_cap"]):
+            _record(engine, finding, now=now, reason="capped", sent=False, delivered=False, shadow=False,
+                    attempts=attempts)
+            counts["capped"] += 1
+            continue
+        if same and same.get("reason") == "failed":
+            wait = _backoff_seconds(policy, attempts)
+            last = same.get("at")
+            if isinstance(last, (int, float)) and not isinstance(last, bool) and now < float(last) + wait:
+                counts["backoff"] += 1
+                continue
         posted = _post(engine, finding)
-        sent = bool(posted.get("posted"))
-        _record(engine, finding, now=now, reason="sent" if sent else "not_posted", sent=sent, shadow=False,
-                http_status=posted.get("http_status"))
-        if sent:
+        delivered = bool(posted.get("accepted"))
+        attempts += 1
+        reason = "sent" if delivered else "failed"
+        _record(engine, finding, now=now, reason=reason, sent=delivered, delivered=delivered, shadow=False,
+                http_status=posted.get("http_status"), attempts=attempts)
+        if delivered:
             counts["sent"] += 1
     return counts
 
@@ -127,6 +160,15 @@ def _anomaly_counts(report: dict | None) -> dict[str, int]:
         if failed:
             counts["dispatch_failed"] = failed
     return counts
+
+
+def _backoff_seconds(policy: dict, attempts: int) -> float:
+    """Wait before retrying a failed POST. ``attempts`` is how many tries already failed."""
+    if attempts <= 0:
+        return 0.0
+    base = float(policy["backoff_base_seconds"])
+    cap = float(policy["backoff_cap_seconds"])
+    return min(base * (2 ** (attempts - 1)), cap)
 
 
 def _whole(value: object) -> int:
@@ -155,6 +197,10 @@ def _task_findings(engine: Engine, *, now: float, stale_seconds: float) -> list[
             continue
         if _leased(row, now):
             continue
+        # A queued task whose dependencies have not passed is waiting on purpose. The scheduler
+        # will not dispatch it, and waking Hephaestus does not unblock it.
+        if row["status"] == "queued" and _waiting_on_deps(engine, row["id"]):
+            continue
         age = _age_seconds(row["updated_at"], now)
         if age is not None and age >= stale_seconds:
             found.append(_task_item(row, "stale_task"))
@@ -175,6 +221,8 @@ def _dispatch_findings(engine: Engine, *, now: float, stale_seconds: float, skip
     found = []
     for row in rows:
         if row["task_id"] in skip_tasks:
+            continue
+        if _task_status(engine, row["task_id"]) == "queued" and _waiting_on_deps(engine, row["task_id"]):
             continue
         age = _age_seconds(row["updated_at"], now)
         if age is None or age < stale_seconds:
@@ -204,6 +252,21 @@ def _task_item(row, criterion: str) -> dict:
         "role": row["role"],
         "status": row["status"],
     }
+
+
+def _waiting_on_deps(engine: Engine, task_id: str) -> bool:
+    row = engine._one(
+        "SELECT 1 AS hit FROM task_deps x JOIN tasks d ON d.id=x.depends_on "
+        "WHERE x.task_id=? AND d.status!='passed' LIMIT 1", (task_id,))
+    return row is not None
+
+
+def _task_status(engine: Engine, task_id: str) -> str | None:
+    row = engine._one("SELECT status FROM tasks WHERE id=?", (task_id,))
+    if row is None:
+        return None
+    status = row["status"]
+    return status if isinstance(status, str) else None
 
 
 def _leased(row, now: float) -> bool:
@@ -330,21 +393,24 @@ def _post(engine: Engine, finding: dict) -> dict:
     try:
         posted = engine.post_role_hook("hephaestus", body)
     except Exception:  # noqa: BLE001 - same rule: never copy hook material into the record
-        return {"posted": False}
+        return {"posted": False, "accepted": False}
     if not isinstance(posted, dict):
-        return {"posted": False}
-    return {"posted": bool(posted.get("posted")), "http_status": posted.get("http_status")}
+        return {"posted": False, "accepted": False}
+    return {"posted": bool(posted.get("posted")), "accepted": bool(posted.get("accepted")),
+            "http_status": posted.get("http_status")}
 
 
-def _record(engine: Engine, finding: dict, *, now: float, reason: str, sent: bool, shadow: bool,
-            http_status: object = None) -> None:
+def _record(engine: Engine, finding: dict, *, now: float, reason: str, sent: bool, delivered: bool,
+            shadow: bool, http_status: object = None, attempts: int = 0) -> None:
     fields: dict = {
         "identity": finding["identity"],
         "state": finding["state"],
         "criterion": finding["criterion"],
         "reason": reason,
         "sent": sent,
+        "delivered": delivered,
         "shadow": shadow,
+        "attempts": attempts,
         "at": now,
     }
     for field in ("status", "dispatch_id", "role", "log", "anomaly"):

@@ -270,6 +270,82 @@ def test_reconcile_runs_on_its_fifteen_minute_cadence(omg_home):
         engine.close()
 
 
+def test_queued_dependency_wait_is_not_an_alert(omg_home):
+    _policy({"watchdog": "on"})
+    transport = Transport()
+    engine = Engine(transport=transport)
+    set_hook(get_paths(), "hephaestus", HOOK_URL, HOOK_KEY)
+    engine.reconcile = lambda *a, **k: {"expired_leases": 0, "uncertain_sends": 0, "rewakes": 0, "blocked": 0}
+    try:
+        job_id = _job(engine.conn)
+        parent = _task(engine.conn, job_id, role="executor", kind="implement", status="working")
+        _touch(engine.conn, parent, NOW - 5000)
+        engine.conn.execute("UPDATE tasks SET lease_expires_at=? WHERE id=?", (NOW + 100, parent))
+        child = _task(engine.conn, job_id, role="metis", kind="analyze", status="queued")
+        _touch(engine.conn, child, NOW - 5000)
+        engine.conn.execute("INSERT INTO task_deps(task_id, depends_on) VALUES (?,?)", (child, parent))
+        watchdog.tick(engine, now=NOW)
+        assert transport.n == 0
+        engine.conn.execute("DELETE FROM task_deps WHERE task_id=?", (child,))
+        watchdog.tick(engine, now=NOW + 1)
+        assert transport.n == 1
+        assert transport.bodies[-1]["alert"] == "stale_task"
+        assert transport.bodies[-1]["task_id"] == child
+    finally:
+        engine.close()
+
+
+def test_undelivered_findings_are_sent_later(omg_home):
+    transport = Transport()
+    engine = Engine(transport=transport)
+    engine.reconcile = lambda *a, **k: {"expired_leases": 0, "uncertain_sends": 0, "rewakes": 0, "blocked": 0}
+    try:
+        _policy({"watchdog": "shadow"})
+        _task(engine.conn, _job(engine.conn))
+        set_hook(get_paths(), "hephaestus", HOOK_URL, HOOK_KEY)
+        watchdog.tick(engine, now=NOW)
+        assert transport.n == 0
+        assert _rows(engine.conn)[-1]["shadow"] is True and _rows(engine.conn)[-1]["delivered"] is False
+        _policy({"watchdog": "on"})
+        watchdog.tick(engine, now=NOW + 1)
+        assert transport.n == 1
+        watchdog.tick(engine, now=NOW + 2)
+        assert transport.n == 1
+
+        other = _task(engine.conn, _job(engine.conn), role="executor", kind="implement", status="queued")
+        _touch(engine.conn, other, NOW - 5000)
+        get_paths().hooks_path.unlink()
+        watchdog.tick(engine, now=NOW + 3)
+        assert transport.n == 1
+        assert any(row["reason"] == "no_hook" and row.get("identity", "").endswith(other) for row in _rows(engine.conn))
+        set_hook(get_paths(), "hephaestus", HOOK_URL, HOOK_KEY)
+        watchdog.tick(engine, now=NOW + 4)
+        assert transport.n == 2
+        assert transport.bodies[-1]["task_id"] == other
+    finally:
+        engine.close()
+
+
+def test_rejected_post_retries_only_after_backoff(omg_home):
+    _policy({"watchdog": "on"})
+    transport = Transport(HttpResult(503, None, "unavailable"))
+    engine = Engine(transport=transport)
+    set_hook(get_paths(), "hephaestus", HOOK_URL, HOOK_KEY)
+    engine.reconcile = lambda *a, **k: {"expired_leases": 0, "uncertain_sends": 0, "rewakes": 0, "blocked": 0}
+    try:
+        _task(engine.conn, _job(engine.conn))
+        watchdog.tick(engine, now=NOW)
+        watchdog.tick(engine, now=NOW + 1)
+        assert transport.n == 1
+        assert _rows(engine.conn)[-1]["delivered"] is False
+        assert _rows(engine.conn)[-1]["reason"] == "failed"
+        watchdog.tick(engine, now=NOW + 10)
+        assert transport.n == 2
+        assert HOOK_URL not in _blob(engine)
+    finally:
+        engine.close()
+
+
 def test_working_lease_and_hook_file_are_not_stalls(omg_home, monkeypatch):
     _policy({"watchdog": "on"})
     transport = Transport()
