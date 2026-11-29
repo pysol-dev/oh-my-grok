@@ -382,26 +382,40 @@ separate destructive path.
 
 ## 13. Watchdog (host service)
 
-Reconcile normally runs only when a Bot routine calls it, and that routine is not a 24/7 process. The watchdog is a
-long-running `omg watchdog run` loop in this checkout's venv. It does not need systemd or cron: PID 1 on this host is
-tini, there is no user bus, and there is no crontab. The process supervises its own loop. `start` daemonizes that
-loop. `ensure` is what a coarse external backstop calls after a reboot.
+The watchdog is a long-running `omg watchdog run` loop in this checkout's venv. It does not need systemd or cron:
+PID 1 on this host is tini, there is no user bus, and there is no crontab. The process supervises its own loop.
+`start` daemonizes that loop. `ensure` is the explicit operator backstop.
+
+Once `features.watchdog` is `shadow` or `on`, the daemon also starts itself. Every `omg` command and the MCP stdio
+server's startup call `ensure_on_invoke`. That check is a pidfile plus an exclusive flock. If the lock is held it
+returns without spawning. If two commands race, a second spawn lock lets only one of them fork. Success prints
+nothing. `OMG_WATCHDOG_AUTOSTART=0` (legacy `OMO_WATCHDOG_AUTOSTART`) skips the check. `off` does not start a
+process. The pytest suite does not start one against this checkout; a test may still start one in a temporary
+`OMG_HOME`.
+
+`omg watchdog stop` writes `state/watchdog/stop` before it signals the process, and the command that stopped it
+does not start a new one. Later `omg` commands and MCP connections see the marker and leave it down. `watchdog start`,
+`watchdog ensure`, and a foreground `watchdog run` clear the marker. A daemon that was spawned by autostart does not
+clear the marker itself, so a stop that lands while the child is still starting is not undone.
 
 The flag is `features.watchdog` in the policy file this checkout loads (`config/policy.json`, or `OMG_CONFIG_DIR`).
 It defaults to `off`. Do not commit that file from a live host. Other feature defaults are unchanged.
 
 | Mode | What a tick does |
 |---|---|
-| `off` | Writes a heartbeat. Does not reconcile, collect, detect, or wake. |
-| `shadow` | Reconcile, then `heal collect` (which still obeys `features.healing`), then stall records. No stall wakes. An unchanged heal corpus does not insert another snapshot. |
-| `on` | Same as `shadow`, and wakes a stalled role when that role has a hook in the secrets store. |
+| `off` | Writes a heartbeat. Does not reconcile, collect, detect, wake, or alert. |
+| `shadow` | Reconcile when its cadence is due, then `heal collect` (which still obeys `features.healing`), then stall records, then stall-guard records. No stall wakes and no stall-guard POSTs. An unchanged heal corpus does not insert another snapshot. |
+| `on` | Same as `shadow`, wakes a stalled role when that role has a hook, and POSTs a new stall-guard finding or reconcile anomaly to the Hephaestus hook. |
 
 Thresholds (policy keys, code defaults):
 
 | Key | Default | Meaning |
 |---|---|---|
-| `watchdog_interval_seconds` | 60 | Sleep between ticks. `--interval` on `run` / `start` / `ensure` overrides it for that process. |
-| `stall_awaiting_resume_seconds` | 600 | `awaiting_resume` older than this is a stall. |
+| `watchdog_interval_seconds` | 60 | Sleep between ticks. `--interval` on `run` / `start` / `ensure` overrides it for that process. Stall-guard runs every tick. |
+| `reconcile_interval_seconds` | 900 | Minimum gap between `Engine.reconcile` calls inside the tick. This is the old `omg-reconcile` cadence (15 minutes). |
+| `stall_guard_stale_seconds` | 900 | Tasks or open dispatches idle this long on a non-terminal job are a stall-guard finding. A `working` task with an unexpired lease is not stale. |
+| `stall_guard_log_window_seconds` | 86400 | A live-fixture harness log in `state/logs` counts when its mtime is inside this window and its last result token is `TIMEOUT`. |
+| `stall_awaiting_resume_seconds` | 600 | Role-wake threshold: `awaiting_resume` older than this is a stall wake. Stall-guard alerts a Hephaestus `awaiting_resume` task with no age threshold, once per state. |
 | `lease_seconds` | 1800 | Every other open task or dispatch. A `working` task with an unexpired lease is not a stall. |
 | `watchdog_wake_cap` | 3 | Stall wakes recorded per task. Further ticks record one `stall_wake_capped` and do not POST. |
 | `backoff_base_seconds`, `backoff_cap_seconds` | 30, 1800 | Wait before the next wake of the same task: base, then double, until the cap. |
@@ -437,10 +451,48 @@ cd /workspace/omg
 dead is replaced. Logs are `state/logs/watchdog.log` (rotated, mode 0600). The heartbeat is
 `state/watchdog/heartbeat.json`.
 
-Nothing respawns the daemon when the host reboots. Point whatever low-frequency backstop you have at `ensure`. This
-host has no cron and no systemd, so the backstop has to be something you already run after boot (a login script, a
-manual check, another machine). It is safe to call on a timer of any coarse period: if the watchdog is alive,
-`ensure` exits 0 without starting a second copy.
+A box reset kills the daemon along with every other process. Nothing in this repo is cron or systemd, so nothing
+restarts it until some `omg` command runs or the MCP stdio server starts. Grok Bot starts that server when it loads
+the connector. That startup is enough to call `ensure_on_invoke`, and it will bring the watchdog back when the flag
+is `shadow` or `on`, autostart is not opted out, and `state/watchdog/stop` is absent. If the connector stays down
+until a person opens a chat, the watchdog stays down for that same stretch. A previous `watchdog stop` leaves the
+marker on disk across the reset, so an intentional stop stays stopped until `start`, `ensure`, or a foreground `run`.
+
+`omg doctor` has a `watchdog_maintenance` row with the last stall-check time and the last successful reconcile time
+(`never` until the first one). The row does not by itself fail doctor. The existing `watchdog` row still fails when
+`shadow` or `on` expects a live process and the heartbeat is stale.
+
+### Stall-guard and reconcile (no Grok Bot routine)
+
+`omg-stall-guard` (every 10 minutes) and `omg-reconcile` (every 15 minutes) are superseded once this watchdog is
+installed and the flag is `shadow` or `on`. Disable those routines in the Grok Bot UI so they stop spending weekly
+usage on a poll that usually finds nothing. Do not delete other bots or routines as part of that, and do not
+regenerate webhook secrets. This repo does not ship an `omg-stall-guard` prompt; the live routine is the one named
+that in the Grok Bot UI. `routines/omg-reconcile.md` is the old reconcile prompt and it now says the same.
+
+Stall-guard, every tick, records a finding for each of these:
+
+- a Hephaestus task in `awaiting_resume` on a job that is not `done`, `failed`, or `cancelled`
+- any other non-terminal task, or a `pending` / `sending` / `retry_wait` dispatch, idle for
+  `stall_guard_stale_seconds` (default 15 minutes) on such a job
+- a file directly in `state/logs` whose name contains `live` or `fixture`, whose last result token is `TIMEOUT`,
+  and whose mtime is inside `stall_guard_log_window_seconds` (default one day). `watchdog.log` and `hook_serve`
+  logs are skipped. A symlink that leaves `state/logs`, or that names `hooks.json`, is not read
+
+Reconcile uses `Engine.reconcile` (the same path as `omg reconcile`). It runs when
+`reconcile_interval_seconds` (default 900) have passed since the last successful pass, not on every 60-second tick.
+An anomaly is a non-zero `expired_leases`, `uncertain_sends`, `rewakes`, `blocked`, or `dispatch.failed`.
+`scheduled` and a quiet flush are not anomalies.
+
+On `on`, a new finding or anomaly POSTs to the Hephaestus hook through `Engine.post_role_hook`, the same outbound
+path bus wakes use. The body is ids, the criterion, and the anomaly counts. Each identity is stored as a
+`stall_guard` event and fires once until its state token changes (task status, dispatch, `updated_at`, log mtime,
+or the anomaly signature). A Hephaestus task that the role-wake path already POSTed for the same dispatch is not
+POSTed a second time. No Hephaestus hook records `no_hook` and does not POST. `shadow` writes the event with
+`shadow: true` and does not POST. There is no separate stall-guard feature flag.
+
+The scan does not print or log `state/secrets/hooks.json`. Sending still goes through the existing hook helpers,
+which return booleans and redacted transport results only.
 
 ```bash
 # after a host restart, from the checkout the daemon should run in:

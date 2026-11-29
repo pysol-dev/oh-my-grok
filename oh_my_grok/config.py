@@ -34,6 +34,12 @@ DEFAULT_POLICY = {
     # Host watchdog (features.watchdog). Defaults keep the service inert until an operator turns it on.
     "watchdog_interval_seconds": 60,
     "stall_awaiting_resume_seconds": 600,
+    # Stall-guard replaces the omg-stall-guard / omg-reconcile bot routines.
+    # Reconcile runs on the old routine's 15-minute cadence. Stale means 15 minutes.
+    # Live-fixture TIMEOUT logs count for one day.
+    "reconcile_interval_seconds": 900,
+    "stall_guard_stale_seconds": 900,
+    "stall_guard_log_window_seconds": 86400,
     "watchdog_wake_cap": 3,
     "watchdog_stale_intervals": 3,
     "watchdog_log_max_bytes": 1_048_576,
@@ -115,7 +121,15 @@ def load_policy(config_dir: Path) -> dict:
         pol.update(data)
     pol["features"] = features.normalize(pol.get("features"))
     _validate_backup_policy(pol)
+    _validate_watchdog_policy(pol)
     return pol
+
+
+def _validate_watchdog_policy(pol: dict) -> None:
+    for key in ("reconcile_interval_seconds", "stall_guard_stale_seconds", "stall_guard_log_window_seconds"):
+        value = pol[key]
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValidationError(f"{key} must be a positive integer")
 
 
 def _validate_backup_policy(pol: dict) -> None:

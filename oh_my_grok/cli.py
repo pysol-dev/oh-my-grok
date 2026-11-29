@@ -28,6 +28,40 @@ from . import verifier
 EXIT_OK, EXIT_INTERNAL, EXIT_ABORTED, EXIT_DOCTOR, EXIT_TEST = 0, 1, 7, 8, 9
 
 
+def _maintenance_at(wd: dict | None, key: str) -> str:
+    raw = (wd or {}).get("maintenance")
+    if not isinstance(raw, dict):
+        return "never"
+    value = raw.get(key)
+    return value if isinstance(value, str) and value else "never"
+
+
+def _maintenance_detail(wd: dict | None) -> str:
+    return f"stall_check={_maintenance_at(wd, 'stall_check_at')} reconcile={_maintenance_at(wd, 'reconcile_at')}"
+
+
+def _prepare_watchdog(args) -> None:
+    """Autostart the daemon on ordinary commands. ``stop`` does not restart it.
+
+    A daemon spawned by autostart or ``start`` sets ``OMG_WATCHDOG_FROM_ENSURE`` and leaves a stop
+    marker in place, so a stop that wins the race is not undone when that child reaches ``run``.
+    An explicit foreground ``run``, ``start``, or ``ensure`` clears the marker.
+    """
+    fn = getattr(args, "fn", None)
+    from . import watchdog
+    spawned = os.environ.get("OMG_WATCHDOG_FROM_ENSURE") == "1"
+    if fn is cmd_watchdog_stop:
+        return
+    if fn is cmd_watchdog_run and spawned:
+        if watchdog.stop_intended():
+            args.watchdog_suppressed = True
+        return
+    if fn in (cmd_watchdog_start, cmd_watchdog_ensure, cmd_watchdog_run):
+        watchdog.clear_stop_intent()
+        return
+    watchdog.ensure_on_invoke()
+
+
 def _out(args, data, human: str | None = None):
     data = redact_obj(data)
     if getattr(args, "json", False) or human is None:
@@ -150,9 +184,11 @@ def cmd_doctor(args) -> int:
         from . import watchdog
         wd = watchdog.status(paths)
         add("watchdog", wd["ok"], wd["detail"])
+        add("watchdog_maintenance", True, _maintenance_detail(wd))
     except Exception as ex:  # noqa: BLE001 - doctor reports the failure instead of crashing
         wd = None
         add("watchdog", False, redact(str(ex))[:300])
+        add("watchdog_maintenance", True, _maintenance_detail(None))
     try:
         from . import restic_backup
         for item in restic_backup.doctor_report(paths):
@@ -164,6 +200,8 @@ def cmd_doctor(args) -> int:
             "features_default": load_policy(paths.config_dir)["features"]}
     if wd is not None:
         info["watchdog"] = {k: wd[k] for k in ("alive", "pid", "mode", "stale", "heartbeat_age_seconds", "detail")}
+        info["watchdog"]["stall_check_at"] = _maintenance_at(wd, "stall_check_at")
+        info["watchdog"]["reconcile_at"] = _maintenance_at(wd, "reconcile_at")
     try:
         e = _engine()
         info["bindings"] = [{k: b[k] for k in ("role", "bot_name", "routine_id", "verified_at")}
@@ -632,6 +670,8 @@ def _watchdog_interval(args) -> float | None:
 
 
 def cmd_watchdog_run(args) -> int:
+    if getattr(args, "watchdog_suppressed", False):
+        return EXIT_OK
     from . import watchdog
     res = watchdog.serve(interval=_watchdog_interval(args), once=args.once)
     if res.get("already_running"):
@@ -1006,6 +1046,7 @@ def main(argv=None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
+        _prepare_watchdog(args)
         return args.fn(args)
     except OmgError as e:
         if getattr(args, "json", False):

@@ -18,7 +18,9 @@ FEATURE_MODES: dict[str, tuple[str, ...]] = {
     "repo_lease": (OFF, SHADOW, ENFORCE),
     "healing": (OFF, SHADOW, ENFORCE),
     # Host watchdog. off: the loop records a heartbeat and does not touch the bus.
-    # shadow: reconcile, heal collect, and stall records, no wakes. on: wakes enabled.
+    # shadow: reconcile, heal collect, stall records, and stall-guard records; no wakes and no alerts.
+    # on: wakes a stalled role and POSTs a new stall-guard or reconcile anomaly to Hephaestus.
+    # There is no separate stall-guard flag.
     "watchdog": (OFF, SHADOW, ON),
     # Restic backups of the bus. off: the watchdog does not write to the repo and doctor
     # checks skip. on: the watchdog backs up on the schedule in config. Explicit
