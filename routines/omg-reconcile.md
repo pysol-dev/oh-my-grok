@@ -1,7 +1,12 @@
-# omg-reconcile (optional scheduled infrastructure routine, owned by Hephaestus)
+# omg-reconcile (superseded by the host watchdog)
 
-Not a ninth role. Create ONLY if the user approves ongoing routine usage. Suggested schedule: every 15 minutes.
-Not created by this build.
+Not a ninth role. Do not create this Grok Bot routine when `features.watchdog` is `shadow` or `on` and the
+watchdog process is running. The watchdog calls the same `Engine.reconcile` path on
+`reconcile_interval_seconds` (default 15 minutes) and alerts Hephaestus only when that pass is an anomaly.
+Creating the routine anyway spends weekly usage on a poll that usually has nothing to say.
+
+Create it ONLY if the user approves ongoing routine usage and the watchdog cannot run. Suggested schedule,
+if you must: every 15 minutes. Not created by this build.
 
 ```text
 You are the oh-my-grok reconciler. Call the connected omg MCP tool omg.reconcile with no arguments, exactly once.

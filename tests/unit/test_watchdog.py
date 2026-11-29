@@ -24,9 +24,11 @@ HOOK_URL = "https://wd-secret.invalid/hephaestus/ZZwatchdogPATH"
 HOOK_KEY = "hk_WD_SUPERSECRET_0123456789"
 
 
-def _run(args):
-    return subprocess.run([OMG, *args], capture_output=True, text=True, env=os.environ.copy(), timeout=90,
-                          check=False)
+def _run(args, extra_env=None):
+    env = os.environ.copy()
+    if extra_env:
+        env.update(extra_env)
+    return subprocess.run([OMG, *args], capture_output=True, text=True, env=env, timeout=90, check=False)
 
 
 def _iso(ts: float) -> str:
@@ -455,9 +457,13 @@ def test_doctor_reports_off_stale_and_alive(omg_home):
     off = json.loads(_run(["doctor", "--json"]).stdout)
     check = next(c for c in off["checks"] if c["check"] == "watchdog")
     assert off["ok"] is True and check["ok"] is True and check["detail"] == "off"
+    maintained = next(c for c in off["checks"] if c["check"] == "watchdog_maintenance")
+    assert maintained["ok"] is True
+    assert maintained["detail"] == "stall_check=never reconcile=never"
 
     _policy({"watchdog": "on"})
-    down = json.loads(_run(["doctor", "--json"]).stdout)
+    # doctor itself must not bring the daemon up while this case asserts it is down
+    down = json.loads(_run(["doctor", "--json"], {"OMG_WATCHDOG_AUTOSTART": "0"}).stdout)
     check = next(c for c in down["checks"] if c["check"] == "watchdog")
     assert check["ok"] is False and check["detail"] == "stale"
     assert _run(["doctor", "--json"]).returncode == 8

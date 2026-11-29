@@ -238,6 +238,11 @@ def docs(job_id: Id, query: Annotated[str, Field(min_length=1, max_length=2000)]
 
 def main():
     _setup_logging()
+    try:
+        from oh_my_grok import watchdog
+        watchdog.ensure_on_invoke()
+    except Exception:  # noqa: BLE001 - MCP stdio must stay quiet and keep serving if autostart fails
+        log.warning("watchdog autostart failed")
     server.run("stdio")
 
 

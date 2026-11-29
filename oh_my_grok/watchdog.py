@@ -7,10 +7,16 @@ that variable is set. The value is never written to the heartbeat or the log.
 
 There is no systemd unit and no crontab on the host this serves. ``serve`` is the foreground loop.
 ``start`` daemonizes it with a pidfile and an exclusive lock under the state directory. ``ensure`` is the
-call a coarse external backstop makes after a restart: it starts the loop only when it is not already alive.
+explicit operator backstop. ``ensure_on_invoke`` is the cheap check every ``omg`` command and the MCP
+server run: it spawns the daemon only when the flag is ``shadow`` or ``on``, the stop marker is absent,
+and the instance lock is free. It holds a separate spawn lock across that check so two commands cannot
+each fork a copy. ``OMG_WATCHDOG_AUTOSTART=0`` (``OMO_WATCHDOG_AUTOSTART`` still works) skips it.
+``watchdog stop`` writes the marker first, so the same process does not start a replacement.
 
 ``features.watchdog`` gates the loop. ``off`` writes a heartbeat and does not touch the bus. ``shadow`` runs
-reconcile, heal collect, and stall records, and does not wake. ``on`` also wakes.
+reconcile on ``reconcile_interval_seconds`` (default 15 minutes), heal collect, stall records, and
+stall-guard records, and does not wake or POST stall-guard alerts. ``on`` also wakes and POSTs a new
+stall-guard or reconcile anomaly to the Hephaestus hook. Stall-guard itself runs every tick.
 
 Wake policy, per stalled task, only when the flag is ``on`` and the role has a hook in the secrets store:
 backoff from ``backoff_base_seconds`` / ``backoff_cap_seconds``, at most ``watchdog_wake_cap`` recorded wakes,
@@ -30,9 +36,10 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 
-from . import db, features, healing
+from . import db, features, healing, stall_guard
 from .config import load_policy
 from .engine import PAYLOAD_SCHEMA_VERSION, Engine
 from .errors import GateRefused, OmgError
@@ -45,6 +52,10 @@ _configured_log_path: str | None = None
 
 _HELD: dict[str, int] = {}
 _OPEN_WAKE = ("pending", "sending", "retry_wait")
+_SPAWN_ENV = "OMG_WATCHDOG_FROM_ENSURE"
+_AUTOSTART_ENVS = ("OMG_WATCHDOG_AUTOSTART", "OMO_WATCHDOG_AUTOSTART")
+_AUTOSTART_OFF = frozenset({"0", "false", "no", "off"})
+_MAINTENANCE_KEYS = ("reconcile_unix", "reconcile_at", "stall_check_unix", "stall_check_at")
 
 
 class _RedactFormatter(logging.Formatter):
@@ -86,6 +97,36 @@ def _pid_path(paths: Paths) -> Path:
 
 def _lock_path(paths: Paths) -> Path:
     return _dir(paths) / "watchdog.lock"
+
+
+def _stop_path(paths: Paths) -> Path:
+    return paths.state_dir / "watchdog" / "stop"
+
+
+def stop_intended(paths: Paths | None = None) -> bool:
+    """True after ``watchdog stop`` until an explicit ``start``, ``ensure``, or foreground ``run``."""
+    paths = paths or get_paths()
+    try:
+        return _stop_path(paths).is_file()
+    except OSError:
+        return False
+
+
+def mark_stop_intent(paths: Paths | None = None) -> None:
+    paths = paths or get_paths()
+    path = _dir(paths) / "stop"
+    path.write_text("stop\n")
+    os.chmod(path, 0o600)
+
+
+def clear_stop_intent(paths: Paths | None = None) -> None:
+    paths = paths or get_paths()
+    try:
+        _stop_path(paths).unlink()
+    except FileNotFoundError:
+        return
+    except OSError:
+        return
 
 
 def heartbeat_path(paths: Paths) -> Path:
@@ -147,9 +188,46 @@ def _cmdline(pid: int) -> str:
     return raw.replace(b"\x00", b" ").decode("utf-8", "replace")
 
 
-def _is_watchdog_process(pid: int) -> bool:
+def _process_home(pid: int) -> Path | None:
+    """The runtime root of ``pid``, from its start environment. ``None`` when that cannot be read.
+
+    Only ``OMG_HOME`` and ``OMO_HOME`` are kept. The rest of the environment, including the restic
+    password, is discarded and is not logged.
+    """
+    try:
+        raw = Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
+        return None
+    home = ""
+    legacy = ""
+    for item in raw.split(b"\x00"):
+        if b"=" not in item:
+            continue
+        key, _, value = item.partition(b"=")
+        name = key.decode("utf-8", "replace")
+        if name == "OMG_HOME" and not home:
+            home = value.decode("utf-8", "replace")
+        elif name == "OMO_HOME" and not legacy:
+            legacy = value.decode("utf-8", "replace")
+    chosen = home or legacy
+    if chosen:
+        return Path(chosen).resolve()
+    return CODE_ROOT.resolve()
+
+
+def _is_watchdog_process(pid: int, paths: Paths | None = None) -> bool:
+    """True when ``pid`` is a watchdog whose runtime root is ``paths``.
+
+    The command line alone is not enough: a reused PID can belong to another home's watchdog.
+    """
     command = _cmdline(pid)
-    return "watchdog" in command and ("oh_my_grok" in command or "omg" in command)
+    if "watchdog" not in command or ("oh_my_grok" not in command and "omg" not in command):
+        return False
+    paths = paths or get_paths()
+    home = _process_home(pid)
+    if home is None:
+        return False
+    return home == paths.root.resolve()
 
 
 def _lock_busy(paths: Paths) -> bool:
@@ -389,6 +467,122 @@ def act_on_stalls(engine: Engine, stalls: list[dict], *, now: float, policy: dic
     return counts
 
 
+def _iso_unix(ts: float) -> str:
+    return datetime.fromtimestamp(ts, UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _maintenance(paths: Paths) -> dict:
+    beat = _read_json(heartbeat_path(paths))
+    raw = beat.get("maintenance") if beat else None
+    if not isinstance(raw, dict):
+        return {}
+    return {key: raw[key] for key in _MAINTENANCE_KEYS if key in raw}
+
+
+def _autostart_opted_out() -> bool:
+    for key in _AUTOSTART_ENVS:
+        raw = os.environ.get(key)
+        if raw is not None and raw.strip().lower() in _AUTOSTART_OFF:
+            return True
+    return False
+
+
+def _under_pytest() -> bool:
+    return bool(os.environ.get("PYTEST_CURRENT_TEST")) or "pytest" in sys.modules
+
+
+def _pytest_blocks_autostart(paths: Paths) -> bool:
+    """Pytest must not daemonize the checkout, even when that checkout lives under ``/tmp``.
+
+    A fixture home is a directory pytest created (its path contains ``pytest-``). Any other home
+    during a test, including the checkout itself, does not start a watchdog.
+    """
+    if not _under_pytest():
+        return False
+    root = paths.root.resolve()
+    checkout = CODE_ROOT.resolve()
+    if root == checkout or root.is_relative_to(checkout):
+        return True
+    return "pytest-" not in root.as_posix()
+
+
+def _open_spawn_lock(paths: Paths) -> int:
+    directory = _dir(paths)
+    fd = os.open(directory / "spawn.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    os.fchmod(fd, 0o600)
+    return fd
+
+
+def _release_fd(fd: int) -> None:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def _spawn(interval: float | None, paths: Paths) -> subprocess.Popen:
+    """Daemonize ``watchdog run``. The child re-checks the stop marker and does not clear it."""
+    args = [sys.executable, "-m", "oh_my_grok.cli", "watchdog", "run"]
+    if interval is not None:
+        args.extend(["--interval", str(interval)])
+    log_path = _log_path(paths)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_fd = os.open(log_path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+    os.fchmod(log_fd, 0o600)
+    env = os.environ.copy()
+    env[_SPAWN_ENV] = "1"
+    try:
+        return subprocess.Popen(
+            args, stdin=subprocess.DEVNULL, stdout=log_fd, stderr=subprocess.STDOUT,
+            start_new_session=True, cwd=str(CODE_ROOT), env=env)
+    finally:
+        os.close(log_fd)
+
+
+def ensure_on_invoke(paths: Paths | None = None) -> dict:
+    """Start the daemon if policy allows and nothing is running. Silent: the caller prints nothing.
+
+    Returns immediately. Does not wait for the first tick. A held spawn lock means another command
+    is already starting or stopping the daemon, so this call does not spawn a second one.
+    """
+    try:
+        return _ensure_on_invoke(paths or get_paths())
+    except Exception as exc:  # noqa: BLE001 - autostart must not fail the command that triggered it
+        return {"ok": False, "started": False, "reason": "error",
+                "error": redact(f"{type(exc).__name__}: {exc}")[:200]}
+
+
+def _ensure_on_invoke(paths: Paths) -> dict:
+    if _autostart_opted_out():
+        return {"ok": True, "started": False, "reason": "opt_out"}
+    if _pytest_blocks_autostart(paths):
+        return {"ok": True, "started": False, "reason": "test_suite"}
+    policy = load_policy(paths.config_dir)
+    if policy["features"]["watchdog"] == features.OFF:
+        return {"ok": True, "started": False, "reason": "off"}
+    if stop_intended(paths):
+        return {"ok": True, "started": False, "reason": "stopped"}
+    if _lock_busy(paths):
+        return {"ok": True, "started": False, "already_running": True, "reason": "alive"}
+    fd = _open_spawn_lock(paths)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return {"ok": True, "started": False, "already_running": True, "reason": "locked"}
+    try:
+        if stop_intended(paths):
+            return {"ok": True, "started": False, "reason": "stopped"}
+        if _lock_busy(paths):
+            return {"ok": True, "started": False, "already_running": True, "reason": "alive"}
+        if load_policy(paths.config_dir)["features"]["watchdog"] == features.OFF:
+            return {"ok": True, "started": False, "reason": "off"}
+        proc = _spawn(None, paths)
+        return {"ok": True, "started": True, "pid": proc.pid, "reason": "started"}
+    finally:
+        _release_fd(fd)
+
+
 def tick(engine: Engine, *, now: float | None = None, interval: float | None = None) -> dict:
     """One iteration. Each step is isolated: a failure is recorded and the later steps still run."""
     policy = load_policy(engine.paths.config_dir)
@@ -397,15 +591,12 @@ def tick(engine: Engine, *, now: float | None = None, interval: float | None = N
     mode = policy["features"]["watchdog"]
     moment = time.time() if now is None else now
     step_interval = float(policy["watchdog_interval_seconds"] if interval is None else interval)
+    maintenance = _maintenance(engine.paths)
     if mode == features.OFF:
         outcomes = {name: {"ok": True, "skipped": True, "reason": "watchdog off"}
-                    for name in ("reconcile", "heal_collect", "stalls")}
+                    for name in ("reconcile", "heal_collect", "stalls", "stall_guard")}
     else:
-        outcomes = {
-            "reconcile": _step(lambda: engine.reconcile()),
-            "heal_collect": _step(lambda: _heal(engine)),
-            "stalls": _step(lambda: _stalls(engine, policy, moment, wake=mode == features.ON)),
-        }
+        outcomes, maintenance = _active_steps(engine, policy, moment, maintenance, wake=mode == features.ON)
     # backup is its own flag. The loop is only the clock; off skips the step.
     # Staging cleanup stays inside a step so a failure cannot abort the tick, and it runs
     # only while backup is on so an idle home does not gain state/backup/operation.lock.
@@ -418,9 +609,44 @@ def tick(engine: Engine, *, now: float | None = None, interval: float | None = N
             log.error("step %s failed: %s", name, step.get("error", ""))
     payload = _write_heartbeat(engine.paths, {
         "unix": moment, "ts": db.utcnow(), "mode": mode, "interval_seconds": step_interval, "steps": outcomes,
+        "maintenance": maintenance,
         "restic_password": "set" if os.environ.get("OMG_RESTIC_PASSWORD") else "unset"})
     log.info("tick mode=%s %s", mode, " ".join(_tick_label(name, step) for name, step in outcomes.items()))
     return payload
+
+
+def _active_steps(engine: Engine, policy: dict, moment: float, maintenance: dict, *, wake: bool) -> tuple[dict, dict]:
+    """Reconcile on its 15-minute cadence. Stall detection and heal collect still run every tick."""
+    report: dict = {}
+    interval = float(policy["reconcile_interval_seconds"])
+    if stall_guard.interval_elapsed(maintenance.get("reconcile_unix"), moment, interval):
+        def _reconcile() -> dict:
+            report["value"] = engine.reconcile()
+            return report["value"]
+
+        reconcile_step = _step(_reconcile)
+        if reconcile_step.get("ok"):
+            maintenance["reconcile_unix"] = moment
+            maintenance["reconcile_at"] = _iso_unix(moment)
+    else:
+        reconcile_step = {"ok": True, "skipped": True, "reason": "cadence", "interval_seconds": interval}
+    outcomes = {
+        "reconcile": reconcile_step,
+        "heal_collect": _step(lambda: _heal(engine)),
+        "stalls": _step(lambda: _stalls(engine, policy, moment, wake=wake)),
+    }
+
+    def _guard() -> dict:
+        findings = stall_guard.scan(engine, now=moment)
+        anomaly = stall_guard.reconcile_finding(engine, report.get("value"))
+        if anomaly:
+            findings.append(anomaly)
+        return stall_guard.act(engine, findings, now=moment, wake=wake)
+
+    outcomes["stall_guard"] = _step(_guard)
+    maintenance["stall_check_unix"] = moment
+    maintenance["stall_check_at"] = _iso_unix(moment)
+    return outcomes, maintenance
 
 
 def _backup_step(engine: Engine, now: float) -> dict:
@@ -447,16 +673,40 @@ def _wait(seconds: float, stop: threading.Event, sleep) -> None:
         time.sleep(min(0.2, remaining))
 
 
+def _serve_lock(paths: Paths) -> tuple[InstanceLock | None, dict | None]:
+    """Take the instance lock. A spawned child holds the spawn lock across that acquire.
+
+    ``stop`` uses the same spawn lock while it writes the marker and reads the pidfile. The child
+    therefore either sees the marker and does not serve, or the pidfile is already written before
+    ``stop`` looks, so a successful stop cannot leave this process running.
+    """
+    spawned = os.environ.get(_SPAWN_ENV) == "1"
+    spawn_fd = None
+    try:
+        if spawned:
+            spawn_fd = _open_spawn_lock(paths)
+            fcntl.flock(spawn_fd, fcntl.LOCK_EX)
+            if stop_intended(paths):
+                return None, {"ok": True, "already_running": False, "stopped": True, "pid": None, "ticks": 0}
+        lock = InstanceLock(paths)
+        if not lock.acquire():
+            pid = _read_pid(paths)
+            log.warning("watchdog already running pid=%s", pid)
+            return None, {"ok": True, "already_running": True, "pid": pid, "ticks": 0}
+        return lock, None
+    finally:
+        if spawn_fd is not None:
+            _release_fd(spawn_fd)
+
+
 def serve(paths: Paths | None = None, *, interval: float | None = None, once: bool = False,
           max_ticks: int | None = None, sleep=time.sleep, tick_fn=None) -> dict:
     """Foreground loop. Holds the instance lock until it returns. ``once`` runs a single tick."""
     paths = paths or get_paths()
     paths.ensure()
-    lock = InstanceLock(paths)
-    if not lock.acquire():
-        pid = _read_pid(paths)
-        log.warning("watchdog already running pid=%s", pid)
-        return {"ok": True, "already_running": True, "pid": pid, "ticks": 0}
+    lock, early = _serve_lock(paths)
+    if early is not None or lock is None:
+        return early or {"ok": True, "already_running": False, "pid": None, "ticks": 0}
     stop = threading.Event()
 
     def _on_signal(signum, _frame):
@@ -510,7 +760,7 @@ def status(paths: Paths | None = None, *, now: float | None = None) -> dict:
     policy = load_policy(paths.config_dir)
     mode = policy["features"]["watchdog"]
     pid = _read_pid(paths)
-    running = _lock_busy(paths) or bool(pid and _pid_alive(pid) and _is_watchdog_process(pid))
+    running = _lock_busy(paths) or bool(pid and _pid_alive(pid) and _is_watchdog_process(pid, paths))
     beat = _read_json(heartbeat_path(paths)) if (paths.state_dir / "watchdog").exists() else None
     age = None
     if beat and isinstance(beat.get("unix"), (int, float)):
@@ -524,29 +774,25 @@ def status(paths: Paths | None = None, *, now: float | None = None) -> dict:
         ok, detail, stale = True, "alive", False
     else:
         ok, detail, stale = False, "stale", True
+    maintenance = beat.get("maintenance") if isinstance(beat, dict) else None
+    if not isinstance(maintenance, dict):
+        maintenance = None
     return {"ok": ok, "detail": detail, "alive": bool(running), "pid": pid if running else None,
             "stale_pidfile": bool(pid) and not running and not (pid and _pid_alive(pid)),
-            "mode": mode, "heartbeat": beat, "heartbeat_age_seconds": age, "stale": stale}
+            "mode": mode, "heartbeat": beat, "heartbeat_age_seconds": age, "stale": stale,
+            "maintenance": maintenance}
 
 
 def start(interval: float | None = None, paths: Paths | None = None) -> dict:
     """Daemonize ``watchdog run``. Idempotent when a live instance holds the lock. Recovers a stale pidfile."""
     paths = paths or get_paths()
     paths.ensure()
+    clear_stop_intent(paths)
     current = status(paths)
     if current["alive"]:
         return {"ok": True, "started": False, "already_running": True, "pid": current["pid"]}
-    args = [sys.executable, "-m", "oh_my_grok.cli", "watchdog", "run"]
-    if interval is not None:
-        args.extend(["--interval", str(interval)])
-    log_path = _log_path(paths)
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    log_fd = os.open(log_path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
-    os.fchmod(log_fd, 0o600)
-    with os.fdopen(log_fd, "ab") as handle:
-        # The daemon itself keeps OMG_RESTIC_PASSWORD. Children it spawns, other than restic, scrub it.
-        proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=handle, stderr=subprocess.STDOUT,
-                                start_new_session=True, cwd=str(CODE_ROOT), env=os.environ.copy())
+    # The daemon keeps OMG_RESTIC_PASSWORD. Children it spawns, other than restic, scrub it.
+    proc = _spawn(interval, paths)
     deadline = time.time() + 15
     while time.time() < deadline:
         current = status(paths)
@@ -570,20 +816,34 @@ def ensure(interval: float | None = None, paths: Paths | None = None) -> dict:
 
 
 def stop(paths: Paths | None = None, *, timeout: float = 5.0) -> dict:
-    """SIGTERM the pidfile's process when it is this watchdog. A stale or foreign pidfile is cleared, not killed."""
+    """SIGTERM the pidfile's process when it is this watchdog. A stale or foreign pidfile is cleared, not killed.
+
+    Writes the stop marker under the spawn lock first, so an in-flight autostart does not replace the process.
+    """
     paths = paths or get_paths()
-    pid = _read_pid(paths)
-    if not pid or not _pid_alive(pid) or not _is_watchdog_process(pid):
-        _clear_pidfile(paths)
-        return {"ok": True, "stopped": True, "already_stopped": True, "pid": None}
-    os.kill(pid, signal.SIGTERM)
-    deadline = time.time() + timeout
-    while time.time() < deadline and _pid_alive(pid):
-        time.sleep(0.05)
-    if _pid_alive(pid):
-        os.kill(pid, signal.SIGKILL)
-        time.sleep(0.1)
-    if _read_pid(paths) == pid:
-        _clear_pidfile(paths)
-    alive = _pid_alive(pid)
-    return {"ok": not alive, "stopped": not alive, "already_stopped": False, "pid": None if not alive else pid}
+    fd = None
+    try:
+        try:
+            fd = _open_spawn_lock(paths)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except OSError:
+            fd = None
+        mark_stop_intent(paths)
+        pid = _read_pid(paths)
+        if not pid or not _pid_alive(pid) or not _is_watchdog_process(pid, paths):
+            _clear_pidfile(paths)
+            return {"ok": True, "stopped": True, "already_stopped": True, "pid": None}
+        os.kill(pid, signal.SIGTERM)
+        deadline = time.time() + timeout
+        while time.time() < deadline and _pid_alive(pid):
+            time.sleep(0.05)
+        if _pid_alive(pid):
+            os.kill(pid, signal.SIGKILL)
+            time.sleep(0.1)
+        if _read_pid(paths) == pid:
+            _clear_pidfile(paths)
+        alive = _pid_alive(pid)
+        return {"ok": not alive, "stopped": not alive, "already_stopped": False, "pid": None if not alive else pid}
+    finally:
+        if fd is not None:
+            _release_fd(fd)
