@@ -5,6 +5,8 @@ import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 
+import pytest
+
 from oh_my_grok import db, stall_guard, watchdog
 from oh_my_grok.engine import Engine
 from oh_my_grok.hooks import load_hooks, set_hook
@@ -291,6 +293,91 @@ def test_queued_dependency_wait_is_not_an_alert(omg_home):
         assert transport.n == 1
         assert transport.bodies[-1]["alert"] == "stale_task"
         assert transport.bodies[-1]["task_id"] == child
+    finally:
+        engine.close()
+
+
+@pytest.mark.parametrize("parent_status", ["failed", "rejected", "cancelled"])
+def test_terminal_unsuccessful_parent_is_reported(omg_home, parent_status):
+    _policy({"watchdog": "on"})
+    transport = Transport()
+    engine = Engine(transport=transport)
+    set_hook(get_paths(), "hephaestus", HOOK_URL, HOOK_KEY)
+    engine.reconcile = lambda *a, **k: {"expired_leases": 0, "uncertain_sends": 0, "rewakes": 0, "blocked": 0}
+    try:
+        job_id = _job(engine.conn)
+        parent = _task(engine.conn, job_id, role="executor", kind="implement", status=parent_status)
+        child = _task(engine.conn, job_id, role="metis", kind="analyze", status="queued")
+        _touch(engine.conn, child, NOW - 5000)
+        engine.conn.execute("INSERT INTO task_deps(task_id, depends_on) VALUES (?,?)", (child, parent))
+        watchdog.tick(engine, now=NOW)
+        assert transport.n == 1
+        assert transport.bodies[0]["alert"] == "stale_task"
+        assert transport.bodies[0]["task_id"] == child
+    finally:
+        engine.close()
+
+
+def test_passed_dependency_does_not_hide_an_idle_child(omg_home):
+    _policy({"watchdog": "on"})
+    transport = Transport()
+    engine = Engine(transport=transport)
+    set_hook(get_paths(), "hephaestus", HOOK_URL, HOOK_KEY)
+    engine.reconcile = lambda *a, **k: {"expired_leases": 0, "uncertain_sends": 0, "rewakes": 0, "blocked": 0}
+    try:
+        job_id = _job(engine.conn)
+        parent = _task(engine.conn, job_id, role="executor", kind="implement", status="passed")
+        child = _task(engine.conn, job_id, role="metis", kind="analyze", status="queued")
+        _touch(engine.conn, child, NOW - 900)
+        engine.conn.execute("INSERT INTO task_deps(task_id, depends_on) VALUES (?,?)", (child, parent))
+        did = _dispatch(engine.conn, job_id, child, "metis", status="pending", when=NOW - 100)
+        engine.conn.execute("UPDATE dispatch_outbox SET updated_at=? WHERE id=?", (_iso(NOW - 900), did))
+        watchdog.tick(engine, now=NOW)
+        assert transport.n == 1
+        assert transport.bodies[0]["task_id"] == child
+    finally:
+        engine.close()
+
+
+def test_open_dep_still_hides_a_child_that_also_has_no_failed_parent(omg_home):
+    _policy({"watchdog": "on"})
+    transport = Transport()
+    engine = Engine(transport=transport)
+    set_hook(get_paths(), "hephaestus", HOOK_URL, HOOK_KEY)
+    engine.reconcile = lambda *a, **k: {"expired_leases": 0, "uncertain_sends": 0, "rewakes": 0, "blocked": 0}
+    try:
+        job_id = _job(engine.conn)
+        failed = _task(engine.conn, job_id, role="executor", kind="implement", status="failed")
+        running = _task(engine.conn, job_id, role="explorer", kind="explore", status="working")
+        _touch(engine.conn, running, NOW - 5000)
+        engine.conn.execute("UPDATE tasks SET lease_expires_at=? WHERE id=?", (NOW + 100, running))
+        child = _task(engine.conn, job_id, role="metis", kind="analyze", status="queued")
+        _touch(engine.conn, child, NOW - 5000)
+        engine.conn.execute("INSERT INTO task_deps(task_id, depends_on) VALUES (?,?)", (child, failed))
+        engine.conn.execute("INSERT INTO task_deps(task_id, depends_on) VALUES (?,?)", (child, running))
+        watchdog.tick(engine, now=NOW)
+        assert transport.n == 1
+        assert transport.bodies[0]["task_id"] == child
+    finally:
+        engine.close()
+
+
+def test_fixture_named_log_that_only_says_timeout_is_an_alert(omg_home):
+    _policy({"watchdog": "on"})
+    transport = Transport()
+    engine = Engine(transport=transport)
+    set_hook(get_paths(), "hephaestus", HOOK_URL, HOOK_KEY)
+    engine.reconcile = lambda *a, **k: {"expired_leases": 0, "uncertain_sends": 0, "rewakes": 0, "blocked": 0}
+    try:
+        logs = get_paths().logs_dir
+        logs.mkdir(parents=True, exist_ok=True)
+        harness = logs / "fixture-harness.log"
+        harness.write_text("TIMEOUT\n")
+        os.utime(harness, (NOW, NOW))
+        watchdog.tick(engine, now=NOW)
+        assert transport.n == 1
+        assert transport.bodies[0]["alert"] == "live_fixture_timeout"
+        assert transport.bodies[0]["log"] == "fixture-harness.log"
     finally:
         engine.close()
 

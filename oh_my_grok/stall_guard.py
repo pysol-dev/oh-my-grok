@@ -1,15 +1,24 @@
 """Deterministic stall-guard and reconcile alerts for the watchdog tick.
 
 This replaces the ``omg-stall-guard`` and ``omg-reconcile`` Grok Bot routines. The scan is ordinary
-code: Hephaestus tasks in ``awaiting_resume``, tasks or dispatches idle for ``stall_guard_stale_seconds``
-(default 15 minutes) on non-terminal jobs, and live-fixture harness logs under ``state/logs`` whose
-last result is ``TIMEOUT`` and whose mtime is inside ``stall_guard_log_window_seconds`` (default one
-day). A working task with an unexpired lease is not stale.
+code. On a job that is not ``done``, ``failed``, or ``cancelled`` it reports:
 
-A new finding is recorded once. It is POSTed to the Hephaestus hook, through ``Engine.post_role_hook``,
-only when ``features.watchdog`` is ``on`` and the finding's state token has not already been recorded.
-``shadow`` writes the same record and does not POST. There is no separate feature flag. ``off`` does
-not call this module.
+- a Hephaestus task in ``awaiting_resume``
+- any other non-terminal task, or a ``pending`` / ``sending`` / ``retry_wait`` dispatch, idle for
+  ``stall_guard_stale_seconds`` (default 15 minutes)
+- a live-fixture harness log under ``state/logs`` whose name contains ``live`` or ``fixture``, whose
+  last result token is ``TIMEOUT``, and whose mtime is inside ``stall_guard_log_window_seconds``
+  (default one day). The body does not also have to contain those words.
+
+A ``working`` task with an unexpired lease is not stale. A ``queued`` task is not stale while every
+unfinished dependency is still non-terminal (queued, dispatched, awaiting resume, working, submitted,
+or blocked). A dependency that is ``failed``, ``rejected``, or ``cancelled`` is not a wait: the child
+is reported once it has been idle for the threshold. A dependency that has ``passed`` is not a wait.
+
+Delivery is an accepted POST (HTTP 2xx) through ``Engine.post_role_hook("hephaestus")``, and only when
+``features.watchdog`` is ``on``. ``shadow`` records the finding and does not POST. A shadow note, a
+missing hook, or a POST that was not accepted stays eligible and retries with the watchdog backoff
+until ``watchdog_wake_cap``. There is no separate feature flag. ``off`` does not call this module.
 
 Nothing here opens ``state/secrets/hooks.json`` except the existing hook helpers on the send path, and
 those helpers' errors are not copied into the event, the heartbeat, or the log.
@@ -27,6 +36,8 @@ from .config import canonical_json, load_policy
 from .engine import PAYLOAD_SCHEMA_VERSION, Engine
 from .hooks import hook_status
 from .states import JOB_TERMINAL, TASK_TERMINAL
+
+_UNSUCCESSFUL = frozenset({"failed", "rejected", "cancelled"})
 
 _RESULT = re.compile(r"\b(TIMEOUT|PASSED|FAILED|NOT RUN)\b")
 _ANOMALY_COUNTS = ("expired_leases", "uncertain_sends", "rewakes", "blocked")
@@ -197,8 +208,8 @@ def _task_findings(engine: Engine, *, now: float, stale_seconds: float) -> list[
             continue
         if _leased(row, now):
             continue
-        # A queued task whose dependencies have not passed is waiting on purpose. The scheduler
-        # will not dispatch it, and waking Hephaestus does not unblock it.
+        # A queued task is waiting on purpose only while a dependency is still open. A failed,
+        # rejected, or cancelled dependency will never pass, so the child is a stall.
         if row["status"] == "queued" and _waiting_on_deps(engine, row["id"]):
             continue
         age = _age_seconds(row["updated_at"], now)
@@ -255,10 +266,18 @@ def _task_item(row, criterion: str) -> dict:
 
 
 def _waiting_on_deps(engine: Engine, task_id: str) -> bool:
-    row = engine._one(
-        "SELECT 1 AS hit FROM task_deps x JOIN tasks d ON d.id=x.depends_on "
-        "WHERE x.task_id=? AND d.status!='passed' LIMIT 1", (task_id,))
-    return row is not None
+    """True when the task is still blocked by a non-terminal dependency.
+
+    ``failed``, ``rejected``, and ``cancelled`` are not waits: the scheduler will never dispatch
+    the child, so the child is reported once it is idle. ``passed`` is not a wait either.
+    """
+    rows = engine._all(
+        "SELECT d.status FROM task_deps x JOIN tasks d ON d.id=x.depends_on WHERE x.task_id=?",
+        (task_id,))
+    statuses = [row["status"] for row in rows]
+    if any(status in _UNSUCCESSFUL for status in statuses):
+        return False
+    return any(status not in TASK_TERMINAL for status in statuses)
 
 
 def _task_status(engine: Engine, task_id: str) -> str | None:
@@ -320,7 +339,9 @@ def _one_log(path: Path, *, root: Path, now: float, window: float) -> dict | Non
     matches = list(_RESULT.finditer(text))
     if not matches or matches[-1].group(1) != "TIMEOUT":
         return None
-    if "live" not in text.lower() and "fixture" not in text.lower() and "live" not in lowered:
+    named = "live" in lowered or "fixture" in lowered
+    described = "live" in text.lower() or "fixture" in text.lower()
+    if not named and not described:
         return None
     stamp = resolved.stat().st_mtime_ns
     return {

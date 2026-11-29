@@ -476,9 +476,11 @@ Stall-guard, every tick, records a finding for each of these:
 
 - a Hephaestus task in `awaiting_resume` on a job that is not `done`, `failed`, or `cancelled`
 - any other non-terminal task, or a `pending` / `sending` / `retry_wait` dispatch, idle for
-  `stall_guard_stale_seconds` (default 15 minutes) on such a job. A `queued` task whose dependencies
-  have not passed is waiting on purpose and is not an alert. A `working` task with an unexpired lease
-  is not stale.
+  `stall_guard_stale_seconds` (default 15 minutes) on such a job. A `queued` task is not an alert
+  while a dependency is still non-terminal. A dependency that is `failed`, `rejected`, or `cancelled`
+  is not a wait, and neither is one that has `passed`. A `working` task with an unexpired lease
+  is not stale. A harness log whose name contains `fixture` or `live` counts when its last result
+  token is `TIMEOUT`, even if the body is only that word.
 - a file directly in `state/logs` whose name contains `live` or `fixture`, whose last result token is `TIMEOUT`,
   and whose mtime is inside `stall_guard_log_window_seconds` (default one day). `watchdog.log` and `hook_serve`
   logs are skipped. A symlink that leaves `state/logs`, or that names `hooks.json`, is not read

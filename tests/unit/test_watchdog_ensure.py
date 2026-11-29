@@ -121,6 +121,36 @@ def test_pytest_does_not_start_a_watchdog_in_the_checkout(omg_home, monkeypatch)
     assert not (checkout / "state" / "watchdog" / "spawn.lock").exists()
 
 
+def test_pytest_blocks_a_checkout_that_lives_under_tmp(monkeypatch):
+    monkeypatch.setenv("PYTEST_CURRENT_TEST", "tests/unit/test_watchdog_ensure.py::x")
+    checkout = Path("/tmp/oh-my-grok-checkout")
+    assert watchdog._pytest_blocks_autostart(Paths(root=checkout, config_dir=checkout / "config")) is True
+    fixture = Path("/tmp/pytest-of-user/pytest-1/test_x0/home")
+    assert watchdog._pytest_blocks_autostart(Paths(root=fixture, config_dir=fixture / "config")) is False
+
+
+def test_reused_pid_from_another_home_is_not_this_watchdog(omg_home, monkeypatch, tmp_path):
+    paths = get_paths()
+    paths.ensure()
+    other = tmp_path / "other-home"
+    other.mkdir()
+    watchdog._write_pid(paths, os.getpid())
+    monkeypatch.setattr(watchdog, "_cmdline", lambda _pid: "python -m oh_my_grok.cli watchdog run")
+    monkeypatch.setattr(watchdog, "_process_home", lambda _pid: other.resolve())
+
+    def fake_kill(pid, sig):
+        if sig != 0:
+            raise AssertionError(f"stop signalled a watchdog from another home: {pid} {sig}")
+
+    monkeypatch.setattr(os, "kill", fake_kill)
+    assert watchdog._is_watchdog_process(os.getpid(), paths) is False
+    assert watchdog.status(paths)["alive"] is False
+    stopped = watchdog.stop(paths)
+    assert stopped["already_stopped"] is True
+    monkeypatch.setattr(watchdog, "_process_home", lambda _pid: paths.root.resolve())
+    assert watchdog._is_watchdog_process(os.getpid(), paths) is True
+
+
 def test_spawned_run_obeys_a_stop_marker_and_foreground_run_clears_it(omg_home, monkeypatch):
     _policy({"watchdog": "on"})
     watchdog.mark_stop_intent()
@@ -160,7 +190,7 @@ def test_stop_observes_a_spawned_child_that_is_taking_the_instance_lock(omg_home
 
     killed = []
     monkeypatch.setattr(watchdog.InstanceLock, "acquire", slow_acquire)
-    monkeypatch.setattr(watchdog, "_is_watchdog_process", lambda pid: pid == os.getpid())
+    monkeypatch.setattr(watchdog, "_is_watchdog_process", lambda pid, paths=None: pid == os.getpid())
     monkeypatch.setattr(os, "kill", lambda pid, sig: killed.append((pid, sig)))
     holder: dict = {}
 

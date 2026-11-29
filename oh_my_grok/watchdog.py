@@ -34,7 +34,6 @@ import os
 import signal
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from datetime import UTC, datetime
@@ -189,9 +188,46 @@ def _cmdline(pid: int) -> str:
     return raw.replace(b"\x00", b" ").decode("utf-8", "replace")
 
 
-def _is_watchdog_process(pid: int) -> bool:
+def _process_home(pid: int) -> Path | None:
+    """The runtime root of ``pid``, from its start environment. ``None`` when that cannot be read.
+
+    Only ``OMG_HOME`` and ``OMO_HOME`` are kept. The rest of the environment, including the restic
+    password, is discarded and is not logged.
+    """
+    try:
+        raw = Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
+        return None
+    home = ""
+    legacy = ""
+    for item in raw.split(b"\x00"):
+        if b"=" not in item:
+            continue
+        key, _, value = item.partition(b"=")
+        name = key.decode("utf-8", "replace")
+        if name == "OMG_HOME" and not home:
+            home = value.decode("utf-8", "replace")
+        elif name == "OMO_HOME" and not legacy:
+            legacy = value.decode("utf-8", "replace")
+    chosen = home or legacy
+    if chosen:
+        return Path(chosen).resolve()
+    return CODE_ROOT.resolve()
+
+
+def _is_watchdog_process(pid: int, paths: Paths | None = None) -> bool:
+    """True when ``pid`` is a watchdog whose runtime root is ``paths``.
+
+    The command line alone is not enough: a reused PID can belong to another home's watchdog.
+    """
     command = _cmdline(pid)
-    return "watchdog" in command and ("oh_my_grok" in command or "omg" in command)
+    if "watchdog" not in command or ("oh_my_grok" not in command and "omg" not in command):
+        return False
+    paths = paths or get_paths()
+    home = _process_home(pid)
+    if home is None:
+        return False
+    return home == paths.root.resolve()
 
 
 def _lock_busy(paths: Paths) -> bool:
@@ -451,23 +487,23 @@ def _autostart_opted_out() -> bool:
     return False
 
 
+def _under_pytest() -> bool:
+    return bool(os.environ.get("PYTEST_CURRENT_TEST")) or "pytest" in sys.modules
+
+
 def _pytest_blocks_autostart(paths: Paths) -> bool:
-    """Pytest must not daemonize the checkout. A temp ``OMG_HOME`` is a fixture and may start one."""
-    if not os.environ.get("PYTEST_CURRENT_TEST") and "pytest" not in sys.modules:
+    """Pytest must not daemonize the checkout, even when that checkout lives under ``/tmp``.
+
+    A fixture home is a directory pytest created (its path contains ``pytest-``). Any other home
+    during a test, including the checkout itself, does not start a watchdog.
+    """
+    if not _under_pytest():
         return False
     root = paths.root.resolve()
-    bases = [Path(tempfile.gettempdir()).resolve(), Path("/tmp").resolve(), Path("/var/tmp").resolve()]
-    for key in ("TMPDIR", "TEMP", "TMP"):
-        value = os.environ.get(key)
-        if value:
-            bases.append(Path(value).resolve())
-    for base in bases:
-        try:
-            root.relative_to(base)
-        except ValueError:
-            continue
-        return False
-    return True
+    checkout = CODE_ROOT.resolve()
+    if root == checkout or root.is_relative_to(checkout):
+        return True
+    return "pytest-" not in root.as_posix()
 
 
 def _open_spawn_lock(paths: Paths) -> int:
@@ -724,7 +760,7 @@ def status(paths: Paths | None = None, *, now: float | None = None) -> dict:
     policy = load_policy(paths.config_dir)
     mode = policy["features"]["watchdog"]
     pid = _read_pid(paths)
-    running = _lock_busy(paths) or bool(pid and _pid_alive(pid) and _is_watchdog_process(pid))
+    running = _lock_busy(paths) or bool(pid and _pid_alive(pid) and _is_watchdog_process(pid, paths))
     beat = _read_json(heartbeat_path(paths)) if (paths.state_dir / "watchdog").exists() else None
     age = None
     if beat and isinstance(beat.get("unix"), (int, float)):
@@ -794,7 +830,7 @@ def stop(paths: Paths | None = None, *, timeout: float = 5.0) -> dict:
             fd = None
         mark_stop_intent(paths)
         pid = _read_pid(paths)
-        if not pid or not _pid_alive(pid) or not _is_watchdog_process(pid):
+        if not pid or not _pid_alive(pid) or not _is_watchdog_process(pid, paths):
             _clear_pidfile(paths)
             return {"ok": True, "stopped": True, "already_stopped": True, "pid": None}
         os.kill(pid, signal.SIGTERM)
