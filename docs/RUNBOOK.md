@@ -416,7 +416,7 @@ Thresholds (policy keys, code defaults):
 | `watchdog_interval_seconds` | 60 | Sleep between ticks. `--interval` on `run` / `start` / `ensure` overrides it for that process. Stall-guard runs every tick. |
 | `reconcile_interval_seconds` | 900 | Minimum gap between `Engine.reconcile` calls inside the tick. This is the old `omg-reconcile` cadence (15 minutes). |
 | `stall_guard_stale_seconds` | 900 | Tasks or open dispatches idle this long on a non-terminal job are a stall-guard finding. A `working` task with an unexpired lease is not stale. |
-| `stall_guard_log_window_seconds` | 86400 | A live-fixture harness log in `state/logs` counts when its mtime is inside this window and its last result token is `TIMEOUT`. |
+| `stall_guard_log_window_seconds` | 86400 | A live-fixture harness log in `state/logs` counts when its recorded time is inside this window and its last result token is `TIMEOUT`. The time comes from the log body, then from a `YYYYMMDD-HHMM` stamp in the filename (UTC). If neither parses, the file mtime is the fallback. A parsed time outside the window is not an alert. |
 | `stall_awaiting_resume_seconds` | 600 | Role-wake threshold: `awaiting_resume` older than this is a stall wake. Stall-guard alerts a Hephaestus `awaiting_resume` task with no age threshold, once per state. |
 | `lease_seconds` | 1800 | Every other open task or dispatch. A `working` task with an unexpired lease is not a stall. |
 | `watchdog_wake_cap` | 3 | Stall wakes recorded per task. Further ticks record one `stall_wake_capped` and do not POST. |
@@ -482,7 +482,11 @@ Stall-guard, every tick, records a finding for each of these:
   is not stale. A harness log whose name contains `fixture` or `live` counts when its last result
   token is `TIMEOUT`, even if the body is only that word.
 - a file directly in `state/logs` whose name contains `live` or `fixture`, whose last result token is `TIMEOUT`,
-  and whose mtime is inside `stall_guard_log_window_seconds` (default one day). `watchdog.log` and `hook_serve`
+  and whose recorded time is inside `stall_guard_log_window_seconds` (default one day). The time is a timestamp
+  in the log (a top-level record time, otherwise the latest `created_at`, `updated_at`, `started_at`, or `ts`;
+  `omg test live --json` stores `created_at` on each gate), then a `YYYYMMDD-HHMM` stamp in the filename, read
+  as UTC. If neither parses, the file mtime is the fallback. A parsed time outside the window is not an alert,
+  including when a restore has made the mtime look new. `watchdog.log` and `hook_serve`
   logs are skipped. A symlink that leaves `state/logs`, or that names `hooks.json`, is not read
 
 Reconcile uses `Engine.reconcile` (the same path as `omg reconcile`). It runs when
@@ -493,7 +497,9 @@ An anomaly is a non-zero `expired_leases`, `uncertain_sends`, `rewakes`, `blocke
 On `on`, a new finding or anomaly POSTs to the Hephaestus hook through `Engine.post_role_hook`, the same outbound
 path bus wakes use. The body is ids, the criterion, and the anomaly counts. Delivery is an accepted response
 (HTTP 2xx). Each identity is stored as a `stall_guard` event and is not sent again while that delivery still
-matches the state token (task status, dispatch, `updated_at`, log mtime, or the anomaly signature). A shadow
+matches the state token (task status, dispatch, `updated_at`, the log's recorded time or its mtime when no
+time could be parsed, or the anomaly signature). A delivered live-fixture alert that was stamped with the file
+mtime is not sent again when the same log's recorded time is at or before that alert. A shadow
 note, a missing hook, or a POST that was not accepted does not count as delivery: the same finding is sent
 once the mode is `on`, the hook exists, and backoff allows it. Failed attempts wait
 `backoff_base_seconds`, doubling until `backoff_cap_seconds`, and stop after `watchdog_wake_cap`. A Hephaestus

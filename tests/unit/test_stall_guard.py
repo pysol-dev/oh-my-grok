@@ -2,7 +2,7 @@
 import json
 import os
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -460,5 +460,162 @@ def test_working_lease_and_hook_file_are_not_stalls(omg_home, monkeypatch):
         assert reads["n"] == 0
         assert secret not in _blob(engine)
         assert transport.n == 0
+    finally:
+        engine.close()
+
+
+def _open_guard():
+    _policy({"watchdog": "on"})
+    transport = Transport()
+    engine = Engine(transport=transport)
+    set_hook(get_paths(), "hephaestus", HOOK_URL, HOOK_KEY)
+    engine.reconcile = lambda *a, **k: {"expired_leases": 0, "uncertain_sends": 0, "rewakes": 0, "blocked": 0}
+    return transport, engine
+
+
+def _harness_body(*, created_at=None, result="TIMEOUT"):
+    """Shape of ``omg test live --fixture-only --json``. Gate rows carry ``created_at``."""
+    body = {
+        "result": result,
+        "job_id": "00000000-0000-4000-8000-000000000001",
+        "phase": "running",
+        "gates": [],
+        "log": [],
+        "summary": "live fixture job phase=running",
+    }
+    if created_at is not None:
+        body["gates"] = [{
+            "id": "g1", "revision": "abc", "passed": 0, "assurance": "cooperative",
+            "checks": {}, "created_at": created_at, "reduced_assurance": False,
+        }]
+    return json.dumps(body, sort_keys=True)
+
+
+def _plant(name: str, text: str, mtime: float) -> Path:
+    logs = get_paths().logs_dir
+    logs.mkdir(parents=True, exist_ok=True)
+    path = logs / name
+    path.write_text(text)
+    os.utime(path, (mtime, mtime))
+    return path
+
+
+def test_restored_old_filename_log_with_fresh_mtime_does_not_alert(omg_home):
+    """live-fixture-20261113-1405.json stays old after a backup restores a fresh mtime."""
+    transport, engine = _open_guard()
+    try:
+        _plant(
+            "live-fixture-20261113-1405.json",
+            _harness_body(created_at="not-a-timestamp"),
+            NOW)
+        watchdog.tick(engine, now=NOW)
+        assert transport.n == 0
+    finally:
+        engine.close()
+
+
+def test_old_content_time_beats_a_fresh_filename_and_mtime(omg_home):
+    """An in-content timestamp is the recorded time, including a numeric offset."""
+    transport, engine = _open_guard()
+    try:
+        # 30h before NOW is outside the one-day window. Written at UTC+14, the wall
+        # clock is only 16h old if the offset is dropped, which would look recent.
+        true = datetime.fromtimestamp(NOW - 30 * 3600, UTC)
+        created_at = true.astimezone(timezone(timedelta(hours=14))).isoformat()
+        recent_name = datetime.fromtimestamp(NOW - 60, UTC).strftime("live-fixture-%Y%m%d-%H%M.json")
+        _plant(recent_name, _harness_body(created_at=created_at), NOW)
+        watchdog.tick(engine, now=NOW)
+        assert transport.n == 0
+    finally:
+        engine.close()
+
+
+def test_recent_content_time_alerts_when_filename_and_mtime_are_old(omg_home):
+    transport, engine = _open_guard()
+    try:
+        created_at = datetime.fromtimestamp(NOW - 60, UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        name = "live-fixture-20261113-1405.json"
+        _plant(name, _harness_body(created_at=created_at), NOW - 86401)
+        watchdog.tick(engine, now=NOW)
+        assert transport.n == 1
+        assert transport.bodies[0]["alert"] == "live_fixture_timeout"
+        assert transport.bodies[0]["log"] == name
+        watchdog.tick(engine, now=NOW + 1)
+        assert transport.n == 1
+        rows = [row for row in _rows(engine.conn) if row.get("criterion") == "live_fixture_timeout"]
+        assert rows[-1]["identity"] == f"live_fixture_timeout:{name}"
+        assert rows[-1]["state"].startswith(f"{name}:recorded:")
+    finally:
+        engine.close()
+
+
+def test_recent_filename_time_alerts_when_the_body_has_no_timestamp(omg_home):
+    transport, engine = _open_guard()
+    try:
+        name = datetime.fromtimestamp(NOW - 120, UTC).strftime("live-fixture-%Y%m%d-%H%M.json")
+        _plant(name, _harness_body(), NOW - 86401)
+        watchdog.tick(engine, now=NOW)
+        assert transport.n == 1
+        assert transport.bodies[0]["log"] == name
+    finally:
+        engine.close()
+
+
+def test_unparseable_log_time_falls_back_to_mtime(omg_home):
+    """No content field and no YYYYMMDD-HHMM in the name: recency is the file mtime.
+
+    The dedupe state stays ``{name}:{mtime_ns}`` so an alert already sent for that
+    mtime is not sent again.
+    """
+    transport, engine = _open_guard()
+    try:
+        path = _plant("fixture-plain.log", "TIMEOUT\n", NOW)
+        watchdog.tick(engine, now=NOW)
+        assert transport.n == 1
+        assert transport.bodies[0]["log"] == "fixture-plain.log"
+        state = [row for row in _rows(engine.conn) if row.get("log") == "fixture-plain.log"][-1]["state"]
+        assert state == f"fixture-plain.log:{path.stat().st_mtime_ns}"
+        os.utime(path, (NOW - 86401, NOW - 86401))
+        watchdog.tick(engine, now=NOW + 1)
+        assert transport.n == 1
+        fresh = _plant("live-also.log", "TIMEOUT\n", NOW + 1)
+        watchdog.tick(engine, now=NOW + 1)
+        assert transport.n == 2
+        os.utime(fresh, (NOW + 1 - 86401, NOW + 1 - 86401))
+        watchdog.tick(engine, now=NOW + 2)
+        assert transport.n == 2
+    finally:
+        engine.close()
+
+
+def test_delivered_mtime_stamp_is_not_resent_for_the_same_recorded_time(omg_home):
+    """A delivered alert whose state is still the old mtime token is not sent again."""
+    transport, engine = _open_guard()
+    try:
+        name = "live-fixture-kept.json"
+        created = datetime.fromtimestamp(NOW - 3600, UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        path = _plant(name, _harness_body(created_at=created), NOW)
+        engine.conn.execute(
+            "INSERT INTO events(ts,kind,actor,data_json) VALUES (?,?,?,?)",
+            (_iso(NOW), "stall_guard", "watchdog", json.dumps({
+                "identity": f"live_fixture_timeout:{name}",
+                "state": f"{name}:111",
+                "criterion": "live_fixture_timeout",
+                "reason": "sent",
+                "sent": True,
+                "delivered": True,
+                "shadow": False,
+                "attempts": 1,
+                "at": NOW,
+                "log": name,
+            })))
+        watchdog.tick(engine, now=NOW)
+        assert transport.n == 0
+        newer = datetime.fromtimestamp(NOW + 30, UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        path.write_text(_harness_body(created_at=newer))
+        os.utime(path, (NOW + 30, NOW + 30))
+        watchdog.tick(engine, now=NOW + 30)
+        assert transport.n == 1
+        assert transport.bodies[0]["log"] == name
     finally:
         engine.close()
