@@ -10,6 +10,7 @@ logs/
 *.log
 # environments / caches
 .venv/
+.bootstrap.lock
 __pycache__/
 *.pyc
 .pytest_cache/

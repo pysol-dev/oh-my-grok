@@ -14,6 +14,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import TypedDict
 
 from . import __version__, db, sandbox
 from .config import TEMPLATE_MARKERS, load_policy, load_verifier_profiles
@@ -26,6 +27,13 @@ from .states import ROLES
 from . import verifier
 
 EXIT_OK, EXIT_INTERNAL, EXIT_ABORTED, EXIT_DOCTOR, EXIT_TEST = 0, 1, 7, 8, 9
+
+
+class BootHookStatus(TypedDict):
+    check: str
+    ok: bool
+    status: str
+    detail: str
 
 
 def _maintenance_at(wd: dict | None, key: str) -> str:
@@ -95,6 +103,29 @@ def cmd_mcp_command(args) -> int:
 
 
 # ---------------------------------------------------------------- doctor / migrate
+def boot_hook_status(home: Path | None = None) -> BootHookStatus:
+    """Read-only report of whether the boot-ensure hook is present in .bashrc or .profile.
+
+    Does not edit those files. A missing hook is a warning: doctor still succeeds, because
+    installing the line is an operator step on the host.
+    """
+    root = Path(home) if home is not None else Path(os.environ.get("HOME") or Path.home())
+    present: list[str] = []
+    for name in (".bashrc", ".profile"):
+        path = root / name
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if "boot-ensure.sh" in text:
+            present.append(name)
+    if present:
+        return {"check": "boot_hook", "ok": True, "status": "PASS",
+                "detail": "present in " + ",".join(present)}
+    return {"check": "boot_hook", "ok": True, "status": "WARN",
+            "detail": "absent from .bashrc and .profile (see docs/RUNBOOK.md)"}
+
+
 def cmd_doctor(args) -> int:
     paths = get_paths()
     checks = []
@@ -196,6 +227,8 @@ def cmd_doctor(args) -> int:
             add(item["check"], item["ok"], item.get("detail", ""), status=item.get("status"))
     except Exception as ex:  # noqa: BLE001 - doctor reports the failure instead of crashing
         add("backup_repo", False, redact(str(ex))[:300])
+    hook = boot_hook_status()
+    add(hook["check"], hook["ok"], hook["detail"], status=hook["status"])
     # informational (do not fail doctor): live wiring is the operator's job
     info = {"hooks_configured": hook_status(paths), "lsp_tools": lsp_info,
             "features_default": load_policy(paths.config_dir)["features"]}

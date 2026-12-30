@@ -10,6 +10,8 @@
 #   tooling/requirements-tools.lock    -> tools/venv     (ruff, basedpyright, nodejs-wheel-binaries)
 #   tooling/node/package-lock.json     -> tools/node     (typescript, typescript-language-server)
 #   tooling/restic.lock                -> tools/restic   (restic 0.19.1, sha256-pinned)
+#
+# Concurrent runs serialize on .bootstrap.lock so two installs cannot share a half-built venv.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
@@ -34,6 +36,17 @@ for a in "$@"; do
     *) echo "unknown argument: $a" >&2; exit 2 ;;
   esac
 done
+
+if ! command -v flock >/dev/null 2>&1; then
+  echo "need flock (util-linux) so concurrent bootstrap runs stay safe" >&2
+  exit 8
+fi
+BOOTSTRAP_LOCK="$ROOT/.bootstrap.lock"
+exec 8>"$BOOTSTRAP_LOCK"
+if ! flock 8; then
+  echo "bootstrap: could not lock $BOOTSTRAP_LOCK" >&2
+  exit 8
+fi
 
 problems=0
 say() { printf '%s\n' "$*"; }

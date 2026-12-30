@@ -1,0 +1,327 @@
+"""Boot hook: detach, flock, missing venv, stop marker, opt-out, silent terminal."""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import stat
+import subprocess
+import time
+from pathlib import Path
+
+from oh_my_grok.cli import boot_hook_status
+from oh_my_grok.paths import get_paths
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "scripts" / "boot-ensure.sh"
+OMG = str(ROOT / "omg")
+HOOK_LINE = (
+    "[ -x /workspace/omg/scripts/boot-ensure.sh ] && "
+    "/workspace/omg/scripts/boot-ensure.sh >/dev/null 2>&1"
+)
+
+
+def _policy(feats, **extra):
+    path = Path(os.environ["OMG_CONFIG_DIR"]) / "policy.json"
+    data = json.loads(path.read_text())
+    data["features"] = feats
+    data.update(extra)
+    path.write_text(json.dumps(data))
+
+
+def _run_hook(args_env=None, *, foreground=True, timeout=30, script=None):
+    env = os.environ.copy()
+    env["OMG_BOOT_ENSURE_FOREGROUND"] = "1" if foreground else "0"
+    if not foreground:
+        env.pop("OMG_BOOT_ENSURE_FOREGROUND", None)
+    env.pop("OMG_BOOT_ENSURE_WORKER", None)
+    if args_env:
+        env.update(args_env)
+    return subprocess.run(
+        [str(script or SCRIPT)], capture_output=True, text=True, env=env, timeout=timeout, check=False)
+
+
+def _wait_log(home: Path, needle: str, timeout: float = 20.0) -> str:
+    log = home / "state" / "logs" / "boot-ensure.log"
+    deadline = time.time() + timeout
+    text = ""
+    while time.time() < deadline:
+        if log.is_file():
+            text = log.read_text()
+            if needle in text:
+                return text
+        time.sleep(0.05)
+    raise AssertionError(f"log did not contain {needle!r}: {text!r}")
+
+
+def _fake_checkout(tmp_path: Path, *, bootstrap_sleep: float = 0.0, venv: str = "missing") -> Path:
+    checkout = tmp_path / "checkout"
+    scripts = checkout / "scripts"
+    scripts.mkdir(parents=True)
+    shutil.copy(SCRIPT, scripts / "boot-ensure.sh")
+    os.chmod(scripts / "boot-ensure.sh", 0o755)
+    pkg = checkout / "oh_my_grok"
+    pkg.mkdir()
+    shutil.copy(ROOT / "oh_my_grok" / "__init__.py", pkg / "__init__.py")
+    shutil.copy(ROOT / "oh_my_grok" / "redact.py", pkg / "redact.py")
+    sleep_line = f"sleep {bootstrap_sleep}\n" if bootstrap_sleep else ""
+    (scripts / "bootstrap.sh").write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f"ROOT=\"$(cd \"$(dirname \"$0\")/..\" && pwd)\"\n"
+        f"echo run >> \"$ROOT/bootstrap.runs\"\n"
+        f"{sleep_line}"
+        "mkdir -p \"$ROOT/.venv/bin\"\n"
+        "cat > \"$ROOT/.venv/bin/python\" << 'PY'\n"
+        "#!/usr/bin/env bash\n"
+        "exit 0\n"
+        "PY\n"
+        "chmod +x \"$ROOT/.venv/bin/python\"\n"
+    )
+    os.chmod(scripts / "bootstrap.sh", 0o755)
+    if venv == "broken":
+        bindir = checkout / ".venv" / "bin"
+        bindir.mkdir(parents=True)
+        py = bindir / "python"
+        py.write_text("#!/usr/bin/env bash\nexit 1\n")
+        py.chmod(py.stat().st_mode | stat.S_IEXEC)
+    elif venv == "ok":
+        bindir = checkout / ".venv" / "bin"
+        bindir.mkdir(parents=True)
+        py = bindir / "python"
+        py.write_text("#!/usr/bin/env bash\nexit 0\n")
+        py.chmod(py.stat().st_mode | stat.S_IEXEC)
+    return checkout
+
+
+def test_parent_returns_immediately_and_prints_nothing(omg_home, tmp_path):
+    checkout = _fake_checkout(tmp_path, bootstrap_sleep=2.0, venv="missing")
+    started = time.time()
+    result = _run_hook({"OMG_HOME": str(omg_home)}, foreground=False, timeout=5,
+                       script=checkout / "scripts" / "boot-ensure.sh")
+    elapsed = time.time() - started
+    assert result.returncode == 0
+    assert result.stdout == ""
+    assert result.stderr == ""
+    assert elapsed < 1.0
+    _wait_log(omg_home, "boot-ensure done", timeout=10)
+    assert (checkout / "bootstrap.runs").read_text().count("run") == 1
+
+
+def test_foreground_prints_nothing(omg_home, tmp_path):
+    checkout = _fake_checkout(tmp_path, venv="ok")
+    result = _run_hook({"OMG_HOME": str(omg_home)}, script=checkout / "scripts" / "boot-ensure.sh")
+    assert result.returncode == 0
+    assert result.stdout == ""
+    assert result.stderr == ""
+    log = (omg_home / "state" / "logs" / "boot-ensure.log").read_text()
+    assert "venv ok" in log
+    assert "T" in log.splitlines()[0]
+
+
+def test_missing_venv_runs_bootstrap(omg_home, tmp_path):
+    checkout = _fake_checkout(tmp_path, venv="missing")
+    result = _run_hook({"OMG_HOME": str(omg_home)}, script=checkout / "scripts" / "boot-ensure.sh")
+    assert result.returncode == 0
+    assert (checkout / "bootstrap.runs").read_text().count("run") == 1
+    assert (checkout / ".venv" / "bin" / "python").is_file()
+    log = (omg_home / "state" / "logs" / "boot-ensure.log").read_text()
+    assert "venv missing or broken" in log
+
+
+def test_broken_venv_runs_bootstrap(omg_home, tmp_path):
+    checkout = _fake_checkout(tmp_path, venv="broken")
+    result = _run_hook({"OMG_HOME": str(omg_home)}, script=checkout / "scripts" / "boot-ensure.sh")
+    assert result.returncode == 0
+    assert (checkout / "bootstrap.runs").read_text().count("run") == 1
+
+
+def test_healthy_venv_skips_bootstrap(omg_home, tmp_path):
+    checkout = _fake_checkout(tmp_path, venv="ok")
+    result = _run_hook({"OMG_HOME": str(omg_home)}, script=checkout / "scripts" / "boot-ensure.sh")
+    assert result.returncode == 0
+    assert not (checkout / "bootstrap.runs").exists()
+
+
+def test_second_call_is_idempotent_when_venv_is_ok(omg_home, tmp_path):
+    checkout = _fake_checkout(tmp_path, venv="missing")
+    script = checkout / "scripts" / "boot-ensure.sh"
+    first = _run_hook({"OMG_HOME": str(omg_home)}, script=script)
+    second = _run_hook({"OMG_HOME": str(omg_home)}, script=script)
+    assert first.returncode == 0 and second.returncode == 0
+    assert first.stdout == second.stdout == ""
+    assert (checkout / "bootstrap.runs").read_text().count("run") == 1
+
+
+def test_lock_lets_only_one_worker_run(omg_home, tmp_path):
+    checkout = _fake_checkout(tmp_path, bootstrap_sleep=1.5, venv="missing")
+    script = checkout / "scripts" / "boot-ensure.sh"
+    env = os.environ.copy()
+    env["OMG_HOME"] = str(omg_home)
+    env["OMG_BOOT_ENSURE_FOREGROUND"] = "1"
+    first = subprocess.Popen([str(script)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+    deadline = time.time() + 5
+    runs = checkout / "bootstrap.runs"
+    while time.time() < deadline and not runs.exists():
+        time.sleep(0.02)
+    assert runs.exists()
+    second = _run_hook({"OMG_HOME": str(omg_home)}, script=script, timeout=5)
+    out, err = first.communicate(timeout=10)
+    assert first.returncode == 0
+    assert second.returncode == 0
+    assert out == "" and err == ""
+    assert second.stdout == "" and second.stderr == ""
+    assert (checkout / "bootstrap.runs").read_text().count("run") == 1
+
+
+def test_omo_home_is_honored_when_omg_home_is_unset(tmp_path, monkeypatch):
+    checkout = _fake_checkout(tmp_path, venv="ok")
+    home = tmp_path / "legacy-home"
+    home.mkdir()
+    env = os.environ.copy()
+    env.pop("OMG_HOME", None)
+    env["OMO_HOME"] = str(home)
+    env["OMG_BOOT_ENSURE_FOREGROUND"] = "1"
+    result = subprocess.run(
+        [str(checkout / "scripts" / "boot-ensure.sh")],
+        capture_output=True, text=True, env=env, timeout=15, check=False)
+    assert result.returncode == 0
+    assert result.stdout == "" and result.stderr == ""
+    assert (home / "state" / "logs" / "boot-ensure.log").is_file()
+
+
+def _stop_watchdog():
+    subprocess.run([OMG, "watchdog", "stop"], capture_output=True, text=True, env=os.environ.copy(),
+                   timeout=30, check=False)
+
+
+def test_stop_marker_is_honored(omg_home):
+    from oh_my_grok import watchdog
+    _policy({"watchdog": "on"})
+    paths = get_paths()
+    paths.ensure()
+    watchdog.mark_stop_intent(paths)
+    try:
+        result = _run_hook()
+        assert result.returncode == 0
+        assert result.stdout == "" and result.stderr == ""
+        log = (omg_home / "state" / "logs" / "boot-ensure.log").read_text()
+        assert "reason=stopped" in log
+        assert watchdog.status(paths)["alive"] is False
+        assert watchdog.stop_intended(paths)
+    finally:
+        _stop_watchdog()
+
+
+def test_autostart_opt_out_is_honored(omg_home):
+    from oh_my_grok import watchdog
+    _policy({"watchdog": "on"})
+    paths = get_paths()
+    try:
+        result = _run_hook({"OMG_WATCHDOG_AUTOSTART": "0"})
+        assert result.returncode == 0
+        log = (omg_home / "state" / "logs" / "boot-ensure.log").read_text()
+        assert "reason=opt_out" in log
+        assert watchdog.status(paths)["alive"] is False
+    finally:
+        _stop_watchdog()
+
+
+def test_ensure_on_invoke_starts_once(omg_home):
+    from oh_my_grok import watchdog
+    _policy({"watchdog": "on"})
+    paths = get_paths()
+    try:
+        first = _run_hook()
+        assert first.returncode == 0
+        deadline = time.time() + 15
+        alive = None
+        while time.time() < deadline:
+            alive = watchdog.status(paths)
+            if alive["alive"]:
+                break
+            time.sleep(0.05)
+        assert alive is not None and alive["alive"] is True
+        pid = alive["pid"]
+        second = _run_hook()
+        assert second.returncode == 0
+        again = watchdog.status(paths)
+        assert again["alive"] is True
+        assert again["pid"] == pid
+        log = (omg_home / "state" / "logs" / "boot-ensure.log").read_text()
+        assert "reason=started" in log or "reason=alive" in log
+    finally:
+        _stop_watchdog()
+
+
+def test_log_redacts_secret_values(omg_home, tmp_path, monkeypatch):
+    checkout = _fake_checkout(tmp_path, venv="missing")
+    secret = "restic-password-super-secret-value"
+    (checkout / "scripts" / "bootstrap.sh").write_text(
+        "#!/usr/bin/env bash\n"
+        f"echo password={secret}\n"
+        "ROOT=\"$(cd \"$(dirname \"$0\")/..\" && pwd)\"\n"
+        "mkdir -p \"$ROOT/.venv/bin\"\n"
+        "printf '#!/usr/bin/env bash\\nexit 0\\n' > \"$ROOT/.venv/bin/python\"\n"
+        "chmod +x \"$ROOT/.venv/bin/python\"\n"
+    )
+    os.chmod(checkout / "scripts" / "bootstrap.sh", 0o755)
+    result = _run_hook({"OMG_HOME": str(omg_home)}, script=checkout / "scripts" / "boot-ensure.sh")
+    assert result.returncode == 0
+    log = (omg_home / "state" / "logs" / "boot-ensure.log").read_text()
+    assert secret not in log
+    assert "[REDACTED]" in log
+
+
+def test_boot_hook_status_reads_dotfiles_and_does_not_write(tmp_path):
+    bashrc = tmp_path / ".bashrc"
+    profile = tmp_path / ".profile"
+    bashrc.write_text("# empty\n")
+    profile.write_text("# empty\n")
+    before = (bashrc.read_text(), profile.read_text(), bashrc.stat().st_mtime, profile.stat().st_mtime)
+    missing = boot_hook_status(tmp_path)
+    assert missing["ok"] is True and missing["status"] == "WARN"
+    assert "absent" in missing["detail"]
+    bashrc.write_text(HOOK_LINE + "\n")
+    present = boot_hook_status(tmp_path)
+    assert present["status"] == "PASS" and ".bashrc" in present["detail"]
+    after = (bashrc.read_text(), profile.read_text())
+    assert after[1] == before[1]
+    assert bashrc.read_text() == HOOK_LINE + "\n"
+
+
+def test_doctor_reports_boot_hook_without_failing(omg_home, tmp_path, monkeypatch):
+    env = dict(os.environ)
+    home = tmp_path / "dotfiles"
+    home.mkdir()
+    (home / ".bashrc").write_text("# no hook\n")
+    (home / ".profile").write_text("# no hook\n")
+    env["HOME"] = str(home)
+    subprocess.run([OMG, "migrate"], capture_output=True, text=True, env=env, timeout=60, check=False)
+    warned = subprocess.run([OMG, "doctor", "--json"], capture_output=True, text=True, env=env,
+                            timeout=90, check=False)
+    body = json.loads(warned.stdout)
+    check = next(c for c in body["checks"] if c["check"] == "boot_hook")
+    assert check["ok"] is True and check["status"] == "WARN"
+    (home / ".profile").write_text(HOOK_LINE + "\n")
+    passed = subprocess.run([OMG, "doctor", "--json"], capture_output=True, text=True, env=env,
+                            timeout=90, check=False)
+    body = json.loads(passed.stdout)
+    check = next(c for c in body["checks"] if c["check"] == "boot_hook")
+    assert check["ok"] is True and check["status"] == "PASS"
+    assert ".profile" in check["detail"]
+    assert (home / ".bashrc").read_text() == "# no hook\n"
+
+
+def test_bootstrap_lock_serializes_concurrent_check(tmp_path):
+    lock = ROOT / ".bootstrap.lock"
+    holder = subprocess.Popen(["flock", str(lock), "sleep", "1.2"])
+    time.sleep(0.1)
+    started = time.time()
+    checked = subprocess.run([str(ROOT / "scripts" / "bootstrap.sh"), "--check"],
+                             capture_output=True, text=True, timeout=30, check=False)
+    elapsed = time.time() - started
+    holder.wait(timeout=5)
+    assert elapsed >= 0.8
+    # --check may exit 8 when tools are absent in this environment; the lock wait is the assertion.
+    assert checked.returncode in (0, 8)
