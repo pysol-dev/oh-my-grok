@@ -193,6 +193,70 @@ def test_bootstrap_repairs_metadata_only_mcp_install(tmp_path):
     assert probe.returncode == 0, probe.stderr
 
 
+def _temp_runtime_repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    shutil.copy(ROOT / "scripts" / "bootstrap.sh", repo / "scripts" / "bootstrap.sh")
+    shutil.copy(ROOT / "scripts" / "boot-ensure.sh", repo / "scripts" / "boot-ensure.sh")
+    os.chmod(repo / "scripts" / "boot-ensure.sh", 0o755)
+    shutil.copy(ROOT / "requirements.lock", repo / "requirements.lock")
+    shutil.copytree(ROOT / "oh_my_grok", repo / "oh_my_grok", ignore=shutil.ignore_patterns("__pycache__"))
+    built = subprocess.run(
+        [str(repo / "scripts" / "bootstrap.sh"), "--no-tools"],
+        capture_output=True, text=True, timeout=180, check=False)
+    assert built.returncode == 0, built.stderr
+    return repo
+
+
+def test_checkout_import_error_does_not_repair_or_wipe_venv(omg_home, tmp_path):
+    repo = _temp_runtime_repo(tmp_path)
+    marker = repo / ".venv" / "keep-me"
+    marker.write_text("healthy\n")
+    (repo / "oh_my_grok" / "__init__.py").write_text("this is not valid python\n")
+    env = os.environ.copy()
+    env["OMG_HOME"] = str(omg_home)
+    env["OMG_BOOT_ENSURE_FOREGROUND"] = "1"
+    result = subprocess.run(
+        [str(repo / "scripts" / "boot-ensure.sh")],
+        capture_output=True, text=True, env=env, timeout=30, check=False)
+    assert result.returncode == 0
+    assert result.stdout == "" and result.stderr == ""
+    assert marker.read_text() == "healthy\n"
+    assert not (repo / ".venv.bootstrap-aside").exists()
+    probe = subprocess.run(
+        [str(repo / ".venv" / "bin" / "python"), "-P", "-c", "import mcp"],
+        capture_output=True, text=True, timeout=30, check=False)
+    assert probe.returncode == 0, probe.stderr
+    log = (omg_home / "state" / "logs" / "boot-ensure.log").read_text()
+    assert "warning: oh_my_grok failed to import" in log
+    assert "venv missing or broken" not in log
+
+
+def test_offline_repair_failure_restores_the_previous_venv(tmp_path):
+    repo = _temp_runtime_repo(tmp_path)
+    marker = repo / ".venv" / "keep-me"
+    marker.write_text("previous\n")
+    site = next((repo / ".venv" / "lib").glob("python3*/site-packages"))
+    shutil.rmtree(site / "mcp")
+    (repo / "requirements.lock").write_text("mcp==0.0.0 --hash=sha256:" + ("0" * 64) + "\n")
+    result = subprocess.run(
+        [str(repo / "scripts" / "bootstrap.sh"), "--no-tools"],
+        capture_output=True, text=True, timeout=180, check=False)
+    assert result.returncode == 8
+    assert "mcp" in result.stderr
+    assert marker.read_text() == "previous\n"
+    assert (repo / ".venv" / "bin" / "python").exists()
+    assert not (repo / ".venv.bootstrap-aside").exists()
+    still_missing = subprocess.run(
+        [str(repo / ".venv" / "bin" / "python"), "-P", "-c", "import mcp"],
+        capture_output=True, text=True, timeout=30, check=False)
+    assert still_missing.returncode != 0
+    pytest_still = subprocess.run(
+        [str(repo / ".venv" / "bin" / "python"), "-P", "-c", "import pytest"],
+        capture_output=True, text=True, timeout=30, check=False)
+    assert pytest_still.returncode == 0, pytest_still.stderr
+
+
 def test_healthy_venv_skips_bootstrap(omg_home, tmp_path):
     checkout = _fake_checkout(tmp_path, venv="ok")
     result = _run_hook({"OMG_HOME": str(omg_home)}, script=checkout / "scripts" / "boot-ensure.sh")
@@ -340,6 +404,13 @@ def test_log_redacts_secret_values(omg_home, tmp_path, monkeypatch):
     assert "[REDACTED]" in log
 
 
+def test_checkout_cd_failure_logs_and_exits_zero():
+    text = SCRIPT.read_text()
+    assert 'if ! cd "$_boot_ensure_root"; then' in text
+    assert "checkout cd failed" in text
+    assert "exit 0" in text
+
+
 def test_foreground_hook_ignores_pythonhome(omg_home, tmp_path):
     hostile = tmp_path / "pythonhome"
     hostile.mkdir()
@@ -395,6 +466,21 @@ def test_boot_hook_status_reads_dotfiles_and_does_not_write(tmp_path):
     bashrc.write_text("echo boot-ensure.sh installed\n")
     echoed = boot_hook_status(tmp_path)
     assert echoed["status"] == "WARN"
+    bashrc.write_text('echo "/opt/omg/scripts/boot-ensure.sh"\n')
+    echoed_path = boot_hook_status(tmp_path)
+    assert echoed_path["status"] == "WARN"
+    for line in (
+        "bash /opt/omg/scripts/boot-ensure.sh",
+        "sh /opt/omg/scripts/boot-ensure.sh",
+        ". /opt/omg/scripts/boot-ensure.sh",
+        "source /opt/omg/scripts/boot-ensure.sh",
+        "OMG_HOME=/tmp/home /opt/omg/scripts/boot-ensure.sh",
+        "( /opt/omg/scripts/boot-ensure.sh )",
+        "nice /opt/omg/scripts/boot-ensure.sh",
+        '"/tmp/my omg/scripts/boot-ensure.sh"',
+    ):
+        bashrc.write_text(line + "\n")
+        assert boot_hook_status(tmp_path)["status"] == "PASS", line
     bashrc.write_text(HOOK_LINE + "\n")
     present = boot_hook_status(tmp_path)
     assert present["status"] == "PASS" and ".bashrc" in present["detail"]

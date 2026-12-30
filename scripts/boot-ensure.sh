@@ -14,7 +14,6 @@ _boot_ensure_root="$(cd "$(dirname "$_boot_ensure_self")/.." && pwd)"
 # Shell startup may leave cwd in an untrusted checkout. Keep imports on the trusted tree.
 # Do not forward the caller's PYTHONPATH or PYTHONHOME into later Python or bootstrap processes.
 unset PYTHONPATH PYTHONHOME
-cd "$_boot_ensure_root" || true
 
 _boot_ensure_runtime() {
   if [ -n "${OMG_HOME:-}" ]; then
@@ -25,6 +24,17 @@ _boot_ensure_runtime() {
     printf '%s\n' "$_boot_ensure_root"
   fi
 }
+
+if ! cd "$_boot_ensure_root"; then
+  _boot_ensure_cd_home="$(_boot_ensure_runtime)"
+  mkdir -p "$_boot_ensure_cd_home/state/logs" 2>/dev/null || true
+  printf '%s checkout cd failed\n' "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" \
+    >> "$_boot_ensure_cd_home/state/logs/boot-ensure.log" 2>/dev/null || true
+  if [ "${BASH_SOURCE[0]}" != "$0" ]; then
+    return 0
+  fi
+  exit 0
+fi
 
 _boot_ensure_log_max=1048576
 _boot_ensure_log_keep=524288
@@ -71,9 +81,16 @@ _boot_ensure_venv_ok() {
   local py="$_boot_ensure_root/.venv/bin/python"
   [ -x "$py" ] || return 1
   "$py" -P -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)' >/dev/null 2>&1 || return 1
-  "$py" -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import mcp, oh_my_grok' \
-    "$_boot_ensure_root" >/dev/null 2>&1 || return 1
+  "$py" -I -c 'import mcp' >/dev/null 2>&1 || return 1
+  "$py" -I -m pip check >/dev/null 2>&1 || return 1
   return 0
+}
+
+_boot_ensure_checkout_ok() {
+  local py="$_boot_ensure_root/.venv/bin/python"
+  [ -x "$py" ] || return 1
+  "$py" -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import oh_my_grok' \
+    "$_boot_ensure_root" >/dev/null 2>&1
 }
 
 _boot_ensure_worker() {
@@ -100,6 +117,9 @@ _boot_ensure_worker() {
 
   if _boot_ensure_venv_ok; then
     _boot_ensure_log "$log" "venv ok"
+    if ! _boot_ensure_checkout_ok; then
+      _boot_ensure_log "$log" "warning: oh_my_grok failed to import from checkout; leaving venv unchanged"
+    fi
   else
     _boot_ensure_log "$log" "venv missing or broken; running scripts/bootstrap.sh"
     if [ -x "$_boot_ensure_root/scripts/bootstrap.sh" ]; then

@@ -10,6 +10,7 @@ import getpass
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -104,12 +105,8 @@ def cmd_mcp_command(args) -> int:
 
 
 # ---------------------------------------------------------------- doctor / migrate
-_BOOT_HOOK_INVOKE = re.compile(
-    r"(?:^|&&|\|\||;|\||\bthen\b|\bdo\b|\bexec\b)\s*"
-    r"(?:command\s+|builtin\s+)?"
-    r"(?:['\"])?(?:[^\s'\";|&]+/)?scripts/boot-ensure\.sh(?:['\"])?"
-    r"(?:\s|$|[;&|<>])"
-)
+_BOOT_HOOK_SCRIPT = "scripts/boot-ensure.sh"
+_BOOT_HOOK_PREFIXES = frozenset({"bash", "sh", "source", ".", "exec", "command", "builtin", "nohup", "env"})
 
 
 def _shell_code(line: str) -> str:
@@ -140,8 +137,54 @@ def _shell_code(line: str) -> str:
     return "".join(out)
 
 
+def _shell_tokens(code: str) -> list[str]:
+    lexer = shlex.shlex(code, posix=True, punctuation_chars="();&|")
+    lexer.whitespace_split = True
+    try:
+        return list(lexer)
+    except ValueError:
+        return []
+
+
+def _is_boot_script(word: str) -> bool:
+    return word == _BOOT_HOOK_SCRIPT or word.endswith("/" + _BOOT_HOOK_SCRIPT)
+
+
+def _segment_invokes_boot_ensure(words: list[str]) -> bool:
+    index = 0
+    while index < len(words):
+        word = words[index]
+        if word in {"(", ")"}:
+            index += 1
+            continue
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", word):
+            index += 1
+            continue
+        if word == "nice":
+            index += 1
+            if index < len(words) and words[index] == "-n":
+                index += 2
+            elif index < len(words) and words[index].startswith("-"):
+                index += 1
+            continue
+        if word in _BOOT_HOOK_PREFIXES:
+            index += 1
+            continue
+        return _is_boot_script(word)
+    return False
+
+
 def _line_invokes_boot_ensure(line: str) -> bool:
-    return _BOOT_HOOK_INVOKE.search(_shell_code(line)) is not None
+    tokens = _shell_tokens(_shell_code(line))
+    segment: list[str] = []
+    for token in tokens + [";"]:
+        if token in {";", "&&", "||", "|", "&"}:
+            if _segment_invokes_boot_ensure(segment):
+                return True
+            segment = []
+            continue
+        segment.append(token)
+    return False
 
 
 def boot_hook_status(home: Path | None = None) -> BootHookStatus:

@@ -15,8 +15,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
-# Do not import modules from the caller's working directory or PYTHONPATH.
-unset PYTHONPATH
+# Do not import modules from the caller's working directory, PYTHONPATH, or PYTHONHOME.
+unset PYTHONPATH PYTHONHOME
 cd "$ROOT"
 if [ -n "${OMG_TOOLS_DIR:-}" ]; then
   TOOLS="$OMG_TOOLS_DIR"
@@ -72,9 +72,35 @@ venv_python_runs() {
   [ -x "$py" ] && "$py" -P -c 'import sys' >/dev/null 2>&1
 }
 
-runtime_imports_ok() {
+runtime_deps_ok() {
   local py="$ROOT/.venv/bin/python"
-  [ -x "$py" ] && PYTHONPATH="$ROOT" "$py" -P -c 'import mcp, oh_my_grok' >/dev/null 2>&1
+  venv_python_runs "$py" || return 1
+  "$py" -P -c 'import mcp' >/dev/null 2>&1 || return 1
+  "$py" -P -m pip check >/dev/null 2>&1 || return 1
+  return 0
+}
+
+runtime_dep_failure() {
+  local py="$ROOT/.venv/bin/python" detail
+  if ! venv_python_runs "$py"; then
+    printf '%s\n' "python"
+    return 0
+  fi
+  if ! "$py" -P -c 'import mcp' >/dev/null 2>&1; then
+    printf '%s\n' "mcp"
+    return 0
+  fi
+  detail="$("$py" -P -m pip check 2>&1 || true)"
+  if [ -n "$detail" ]; then
+    printf '%s\n' "$detail" | head -n 1
+    return 0
+  fi
+  printf '%s\n' "runtime dependencies"
+}
+
+checkout_import_ok() {
+  local py="$ROOT/.venv/bin/python"
+  [ -x "$py" ] && PYTHONPATH="$ROOT" "$py" -P -c 'import oh_my_grok' >/dev/null 2>&1
 }
 
 install_runtime_lock() {
@@ -82,28 +108,59 @@ install_runtime_lock() {
     -r "$ROOT/requirements.lock"
 }
 
+# Move a venv aside, build a replacement, and restore the old tree if the rebuild fails.
+# The aside copy is deleted only after the new venv passes the dependency health check.
+rebuild_venv() {
+  local dest="$1" aside
+  aside="${dest}.bootstrap-aside"
+  if [ -e "$aside" ] && [ ! -e "$dest" ]; then
+    mv "$aside" "$dest"
+  fi
+  if [ -e "$dest" ]; then
+    rm -rf "$aside"
+    mv "$dest" "$aside"
+  fi
+  if "$SYS_PY" -P -m venv "$dest" && "$dest/bin/python" -P -m pip install -q --disable-pip-version-check \
+      --require-hashes -r "$ROOT/requirements.lock" && [ -x "$dest/bin/python" ] \
+      && "$dest/bin/python" -P -c 'import mcp' >/dev/null 2>&1 \
+      && "$dest/bin/python" -P -m pip check >/dev/null 2>&1; then
+    rm -rf "$aside"
+    return 0
+  fi
+  rm -rf "$dest"
+  if [ -e "$aside" ]; then
+    mv "$aside" "$dest"
+  fi
+  return 1
+}
+
 # --- runtime venv ---------------------------------------------------------------------------------------------
 if [ "$CHECK" = 0 ]; then
   if [ -e "$ROOT/.venv/bin/python" ] && ! venv_python_runs "$ROOT/.venv/bin/python"; then
-    rm -rf "$ROOT/.venv"
+    rebuild_venv "$ROOT/.venv" || true
+  elif [ ! -x "$ROOT/.venv/bin/python" ]; then
+    "$SYS_PY" -P -m venv "$ROOT/.venv"
   fi
-  [ -x "$ROOT/.venv/bin/python" ] || "$SYS_PY" -P -m venv "$ROOT/.venv"
-  install_runtime_lock
+  if [ -x "$ROOT/.venv/bin/python" ]; then
+    install_runtime_lock || true
+  fi
   # pip treats leftover dist-info as installed even when the package directory is gone.
-  # Repair once: force-reinstall the lock, then recreate the venv if imports still fail.
-  if ! runtime_imports_ok; then
+  # Repair third-party deps only. A checkout import error must not rebuild the venv.
+  if [ -x "$ROOT/.venv/bin/python" ] && ! runtime_deps_ok; then
     "$ROOT/.venv/bin/python" -P -m pip install -q --disable-pip-version-check --require-hashes \
       --force-reinstall --no-deps -r "$ROOT/requirements.lock" || true
   fi
-  if ! runtime_imports_ok; then
-    rm -rf "$ROOT/.venv"
-    "$SYS_PY" -P -m venv "$ROOT/.venv"
-    install_runtime_lock
+  if ! runtime_deps_ok; then
+    rebuild_venv "$ROOT/.venv" || true
   fi
 fi
 [ -x "$ROOT/.venv/bin/python" ] || bad ".venv (run scripts/bootstrap.sh)"
 if [ -x "$ROOT/.venv/bin/python" ]; then
-  runtime_imports_ok || bad "python package 'mcp' in .venv"
+  if ! runtime_deps_ok; then
+    bad "python package '$(runtime_dep_failure)' in .venv"
+  elif ! checkout_import_ok; then
+    say "warning: oh_my_grok failed to import from $ROOT; leaving the runtime venv unchanged" >&2
+  fi
 fi
 
 # --- sandbox prerequisite (host package, not installed here) --------------------------------------------------------
@@ -114,12 +171,28 @@ fi
 # --- language-server tools ------------------------------------------------------------------------------------
 if [ "$WANT_TOOLS" = 1 ]; then
   if [ "$CHECK" = 0 ]; then
+    tools_aside="${TOOLS}/venv.bootstrap-aside"
     if [ -e "$TOOLS/venv/bin/python" ] && ! venv_python_runs "$TOOLS/venv/bin/python"; then
-      rm -rf "$TOOLS/venv"
+      rm -rf "$tools_aside"
+      mv "$TOOLS/venv" "$tools_aside"
     fi
-    [ -x "$TOOLS/venv/bin/python" ] || "$SYS_PY" -P -m venv "$TOOLS/venv"
-    "$TOOLS/venv/bin/python" -P -m pip install -q --disable-pip-version-check --require-hashes \
-      -r "$ROOT/tooling/requirements-tools.lock"
+    if [ ! -x "$TOOLS/venv/bin/python" ]; then
+      if ! "$SYS_PY" -P -m venv "$TOOLS/venv"; then
+        rm -rf "$TOOLS/venv"
+        [ -e "$tools_aside" ] && mv "$tools_aside" "$TOOLS/venv"
+      fi
+    fi
+    if [ -x "$TOOLS/venv/bin/python" ]; then
+      if ! "$TOOLS/venv/bin/python" -P -m pip install -q --disable-pip-version-check --require-hashes \
+          -r "$ROOT/tooling/requirements-tools.lock"; then
+        if [ -e "$tools_aside" ]; then
+          rm -rf "$TOOLS/venv"
+          mv "$tools_aside" "$TOOLS/venv"
+        fi
+      elif [ -e "$tools_aside" ]; then
+        rm -rf "$tools_aside"
+      fi
+    fi
     NODE_BIN="$(dirname "$(find "$TOOLS/venv" -path '*nodejs_wheel/bin/node' | head -n1)")"
     NPM_CLI="$NODE_BIN/../lib/node_modules/npm/bin/npm-cli.js"
     mkdir -p "$TOOLS/node"
