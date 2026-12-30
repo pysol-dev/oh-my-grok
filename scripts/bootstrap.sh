@@ -15,7 +15,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
-# Do not import modules from the caller's working directory.
+# Do not import modules from the caller's working directory or PYTHONPATH.
+unset PYTHONPATH
 cd "$ROOT"
 if [ -n "${OMG_TOOLS_DIR:-}" ]; then
   TOOLS="$OMG_TOOLS_DIR"

@@ -44,6 +44,18 @@ def redact_urls(text: Any) -> str:
     return _URL.sub(r"\1\2/[REDACTED-URL]", redact(text))
 
 
+_BOOT_ASSIGN = re.compile(
+    r"(?i)\b([A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|TOKEN)|[A-Z0-9_]*_KEY)"
+    r"(\s*[:=]\s*)([^\s]+)"
+)
+
+
+def redact_boot_log(text: Any) -> str:
+    """Redact boot-ensure.log text: shared secret patterns, webhook URLs, and *_PASSWORD/*_KEY/*_SECRET/*TOKEN."""
+    cleaned = redact_urls(text)
+    return _BOOT_ASSIGN.sub(r"\1\2[REDACTED]", cleaned)
+
+
 def redact_obj(obj: Any) -> Any:
     """Redact a JSON-able object by round-tripping each string."""
     if isinstance(obj, dict):

@@ -278,10 +278,18 @@ def test_ensure_on_invoke_starts_once(omg_home):
 
 def test_log_redacts_secret_values(omg_home, tmp_path, monkeypatch):
     checkout = _fake_checkout(tmp_path, venv="missing")
-    secret = "restic-password-super-secret-value"
+    secrets = {
+        "RESTIC_PASSWORD": "restic-password-super-secret-value",
+        "OMG_HOOK_KEY": "hook-key-super-secret-value",
+        "WEBHOOK_SECRET": "webhook-secret-super-secret-value",
+        "ACCESS_TOKEN": "access-token-super-secret-value",
+    }
+    hook_url = "https://hooks.example.invalid/hephaestus/super-secret-path"
+    printed = "\n".join(f"echo {key}={value}" for key, value in secrets.items())
     (checkout / "scripts" / "bootstrap.sh").write_text(
         "#!/usr/bin/env bash\n"
-        f"echo password={secret}\n"
+        f"{printed}\n"
+        f"echo webhook={hook_url}\n"
         "ROOT=\"$(cd \"$(dirname \"$0\")/..\" && pwd)\"\n"
         "mkdir -p \"$ROOT/.venv/bin\"\n"
         "printf '#!/usr/bin/env bash\\nexit 0\\n' > \"$ROOT/.venv/bin/python\"\n"
@@ -291,21 +299,27 @@ def test_log_redacts_secret_values(omg_home, tmp_path, monkeypatch):
     result = _run_hook({"OMG_HOME": str(omg_home)}, script=checkout / "scripts" / "boot-ensure.sh")
     assert result.returncode == 0
     log = (omg_home / "state" / "logs" / "boot-ensure.log").read_text()
-    assert secret not in log
+    for value in secrets.values():
+        assert value not in log
+    assert "super-secret-path" not in log
     assert "[REDACTED]" in log
 
 
 def test_hook_does_not_import_modules_from_the_startup_cwd(omg_home, tmp_path):
     cwd = tmp_path / "untrusted"
+    hostile = tmp_path / "hostile-pythonpath"
     cwd.mkdir()
+    hostile.mkdir()
     marker = tmp_path / "cwd-import.marker"
-    (cwd / "mcp.py").write_text(f"open({str(marker)!r}, 'w').write('imported')\nraise RuntimeError('cwd mcp')\n")
-    (cwd / "oh_my_grok").mkdir()
-    (cwd / "oh_my_grok" / "__init__.py").write_text(
-        f"open({str(marker)!r}, 'w').write('imported')\nraise RuntimeError('cwd oh_my_grok')\n")
+    payload = f"open({str(marker)!r}, 'w').write('imported')\nraise RuntimeError('hostile import')\n"
+    for root in (cwd, hostile):
+        (root / "mcp.py").write_text(payload)
+        (root / "oh_my_grok").mkdir()
+        (root / "oh_my_grok" / "__init__.py").write_text(payload)
     env = os.environ.copy()
     env["OMG_HOME"] = str(omg_home)
     env["OMG_BOOT_ENSURE_FOREGROUND"] = "1"
+    env["PYTHONPATH"] = str(hostile)
     result = subprocess.run(
         [str(SCRIPT)], capture_output=True, text=True, env=env, timeout=30, check=False, cwd=str(cwd))
     assert result.returncode == 0
@@ -313,6 +327,7 @@ def test_hook_does_not_import_modules_from_the_startup_cwd(omg_home, tmp_path):
     assert not marker.exists()
     log = (omg_home / "state" / "logs" / "boot-ensure.log").read_text()
     assert "venv ok" in log
+    assert "reason=" in log
 
 
 def test_boot_hook_status_reads_dotfiles_and_does_not_write(tmp_path):
@@ -324,6 +339,9 @@ def test_boot_hook_status_reads_dotfiles_and_does_not_write(tmp_path):
     missing = boot_hook_status(tmp_path)
     assert missing["ok"] is True and missing["status"] == "WARN"
     assert "absent" in missing["detail"]
+    bashrc.write_text("# " + HOOK_LINE + "\n")
+    commented = boot_hook_status(tmp_path)
+    assert commented["status"] == "WARN"
     bashrc.write_text(HOOK_LINE + "\n")
     present = boot_hook_status(tmp_path)
     assert present["status"] == "PASS" and ".bashrc" in present["detail"]
@@ -353,6 +371,28 @@ def test_doctor_reports_boot_hook_without_failing(omg_home, tmp_path, monkeypatc
     assert check["ok"] is True and check["status"] == "PASS"
     assert ".profile" in check["detail"]
     assert (home / ".bashrc").read_text() == "# no hook\n"
+
+
+def test_missing_flock_logs_one_line_and_stays_silent(omg_home, tmp_path):
+    checkout = _fake_checkout(tmp_path, venv="ok")
+    stub = tmp_path / "bin"
+    stub.mkdir()
+    for name in ("bash", "readlink", "dirname", "pwd", "mkdir", "chmod", "date", "wc", "tail",
+                 "tr", "mktemp", "rm", "cat", "env", "setsid", "python3"):
+        src = shutil.which(name)
+        if src:
+            os.symlink(src, stub / name)
+    env = os.environ.copy()
+    env["OMG_HOME"] = str(omg_home)
+    env["OMG_BOOT_ENSURE_FOREGROUND"] = "1"
+    env["PATH"] = str(stub)
+    result = subprocess.run(
+        [str(checkout / "scripts" / "boot-ensure.sh")],
+        capture_output=True, text=True, env=env, timeout=15, check=False)
+    assert result.returncode == 0
+    assert result.stdout == "" and result.stderr == ""
+    log = (omg_home / "state" / "logs" / "boot-ensure.log").read_text()
+    assert log.count("flock unavailable") == 1
 
 
 def test_bootstrap_lock_serializes_concurrent_check(tmp_path):

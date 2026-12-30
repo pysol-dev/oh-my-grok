@@ -484,7 +484,8 @@ under `OMG_HOME` (or the checkout when that variable is unset), with timestamps,
 redacted. Concurrent `scripts/bootstrap.sh` runs serialize on `.bootstrap.lock`.
 
 `omg doctor` has a `boot_hook` row. It reads `.bashrc` and `.profile` and does not write them. The row is `PASS`
-when either file contains `boot-ensure.sh`, and `WARN` when neither does. A warning does not fail doctor.
+when either file has an uncommented line that invokes `boot-ensure.sh`, and `WARN` when neither does. A comment
+that only mentions the script does not count. A warning does not fail doctor.
 
 `omg doctor` has a `watchdog_maintenance` row with the last stall-check time and the last successful reconcile time
 (`never` until the first one). The row does not by itself fail doctor. The existing `watchdog` row still fails when

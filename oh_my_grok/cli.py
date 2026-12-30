@@ -9,6 +9,7 @@ import argparse
 import getpass
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -103,11 +104,49 @@ def cmd_mcp_command(args) -> int:
 
 
 # ---------------------------------------------------------------- doctor / migrate
+_BOOT_HOOK_INVOKE = re.compile(
+    r"(?:^|[\s;&|])(?:[^\s;&|]+/)?boot-ensure\.sh(?:\s|$|[;&|<>])"
+)
+
+
+def _shell_code(line: str) -> str:
+    """Return the uncommented portion of one shell line. A comment-only line becomes empty."""
+    stripped = line.lstrip()
+    if not stripped or stripped.startswith("#"):
+        return ""
+    out: list[str] = []
+    quote = ""
+    escaped = False
+    for ch in line:
+        if quote:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\" and quote == '"':
+                escaped = True
+            elif ch == quote:
+                quote = ""
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            out.append(ch)
+            continue
+        if ch == "#":
+            break
+        out.append(ch)
+    return "".join(out)
+
+
+def _line_invokes_boot_ensure(line: str) -> bool:
+    return _BOOT_HOOK_INVOKE.search(_shell_code(line)) is not None
+
+
 def boot_hook_status(home: Path | None = None) -> BootHookStatus:
     """Read-only report of whether the boot-ensure hook is present in .bashrc or .profile.
 
     Does not edit those files. A missing hook is a warning: doctor still succeeds, because
-    installing the line is an operator step on the host.
+    installing the line is an operator step on the host. A comment that only mentions the
+    script does not count.
     """
     root = Path(home) if home is not None else Path(os.environ.get("HOME") or Path.home())
     present: list[str] = []
@@ -117,7 +156,7 @@ def boot_hook_status(home: Path | None = None) -> BootHookStatus:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        if "boot-ensure.sh" in text:
+        if any(_line_invokes_boot_ensure(line) for line in text.splitlines()):
             present.append(name)
     if present:
         return {"check": "boot_hook", "ok": True, "status": "PASS",
