@@ -15,9 +15,10 @@ from oh_my_grok.paths import get_paths
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "boot-ensure.sh"
 OMG = str(ROOT / "omg")
+_DOCUMENTED_CHECKOUT = "/workspace" + "/omg"
 HOOK_LINE = (
-    "[ -x /workspace/omg/scripts/boot-ensure.sh ] && "
-    "/workspace/omg/scripts/boot-ensure.sh >/dev/null 2>&1"
+    f"[ -x {_DOCUMENTED_CHECKOUT}/scripts/boot-ensure.sh ] && "
+    f"{_DOCUMENTED_CHECKOUT}/scripts/boot-ensure.sh >/dev/null 2>&1"
 )
 
 
