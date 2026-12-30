@@ -15,6 +15,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+# Do not import modules from the caller's working directory.
+cd "$ROOT"
 if [ -n "${OMG_TOOLS_DIR:-}" ]; then
   TOOLS="$OMG_TOOLS_DIR"
 elif [ -n "${OMG_TOOLS:-}" ]; then
@@ -55,7 +57,7 @@ bad() { printf 'MISSING: %s\n' "$*" >&2; problems=$((problems + 1)); }
 pick_python() {
   for c in "${OMG_BOOTSTRAP_PYTHON:-${OMO_BOOTSTRAP_PYTHON:-}}" python3.13 python3.12 python3; do
     [ -n "$c" ] && command -v "$c" >/dev/null 2>&1 || continue
-    if "$c" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)' 2>/dev/null; then
+    if "$c" -P -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)' 2>/dev/null; then
       command -v "$c"; return 0
     fi
   done
@@ -64,14 +66,22 @@ pick_python() {
 
 SYS_PY="$(pick_python)" || { echo "need Python >= 3.12 (set OMG_BOOTSTRAP_PYTHON or OMO_BOOTSTRAP_PYTHON)" >&2; exit 8; }
 
+venv_python_runs() {
+  local py="$1"
+  [ -x "$py" ] && "$py" -P -c 'import sys' >/dev/null 2>&1
+}
+
 # --- runtime venv ---------------------------------------------------------------------------------------------
 if [ "$CHECK" = 0 ]; then
-  [ -x "$ROOT/.venv/bin/python" ] || "$SYS_PY" -m venv "$ROOT/.venv"
-  "$ROOT/.venv/bin/python" -m pip install -q --disable-pip-version-check --require-hashes -r "$ROOT/requirements.lock"
+  if [ -e "$ROOT/.venv/bin/python" ] && ! venv_python_runs "$ROOT/.venv/bin/python"; then
+    rm -rf "$ROOT/.venv"
+  fi
+  [ -x "$ROOT/.venv/bin/python" ] || "$SYS_PY" -P -m venv "$ROOT/.venv"
+  "$ROOT/.venv/bin/python" -P -m pip install -q --disable-pip-version-check --require-hashes -r "$ROOT/requirements.lock"
 fi
 [ -x "$ROOT/.venv/bin/python" ] || bad ".venv (run scripts/bootstrap.sh)"
 if [ -x "$ROOT/.venv/bin/python" ]; then
-  "$ROOT/.venv/bin/python" -c 'import mcp' 2>/dev/null || bad "python package 'mcp' in .venv"
+  "$ROOT/.venv/bin/python" -P -c 'import mcp' 2>/dev/null || bad "python package 'mcp' in .venv"
 fi
 
 # --- sandbox prerequisite (host package, not installed here) --------------------------------------------------------
@@ -82,8 +92,11 @@ fi
 # --- language-server tools ------------------------------------------------------------------------------------
 if [ "$WANT_TOOLS" = 1 ]; then
   if [ "$CHECK" = 0 ]; then
-    [ -x "$TOOLS/venv/bin/python" ] || "$SYS_PY" -m venv "$TOOLS/venv"
-    "$TOOLS/venv/bin/python" -m pip install -q --disable-pip-version-check --require-hashes \
+    if [ -e "$TOOLS/venv/bin/python" ] && ! venv_python_runs "$TOOLS/venv/bin/python"; then
+      rm -rf "$TOOLS/venv"
+    fi
+    [ -x "$TOOLS/venv/bin/python" ] || "$SYS_PY" -P -m venv "$TOOLS/venv"
+    "$TOOLS/venv/bin/python" -P -m pip install -q --disable-pip-version-check --require-hashes \
       -r "$ROOT/tooling/requirements-tools.lock"
     NODE_BIN="$(dirname "$(find "$TOOLS/venv" -path '*nodejs_wheel/bin/node' | head -n1)")"
     NPM_CLI="$NODE_BIN/../lib/node_modules/npm/bin/npm-cli.js"

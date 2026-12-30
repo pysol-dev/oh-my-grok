@@ -137,6 +137,27 @@ def test_broken_venv_runs_bootstrap(omg_home, tmp_path):
     assert (checkout / "bootstrap.runs").read_text().count("run") == 1
 
 
+def test_bootstrap_recreates_an_executable_venv_that_cannot_run(tmp_path):
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    shutil.copy(ROOT / "scripts" / "bootstrap.sh", repo / "scripts" / "bootstrap.sh")
+    shutil.copy(ROOT / "requirements.lock", repo / "requirements.lock")
+    bindir = repo / ".venv" / "bin"
+    bindir.mkdir(parents=True)
+    broken = bindir / "python"
+    broken.write_text("#!/usr/bin/env bash\nexit 1\n")
+    broken.chmod(broken.stat().st_mode | stat.S_IEXEC)
+    result = subprocess.run(
+        [str(repo / "scripts" / "bootstrap.sh"), "--no-tools"],
+        capture_output=True, text=True, timeout=180, check=False)
+    assert result.returncode == 0, result.stderr
+    probe = subprocess.run(
+        [str(repo / ".venv" / "bin" / "python"), "-P", "-c", "import mcp, sys; print(sys.executable)"],
+        capture_output=True, text=True, timeout=30, check=False)
+    assert probe.returncode == 0, probe.stderr
+    assert "repo/.venv" in probe.stdout.replace("\\", "/")
+
+
 def test_healthy_venv_skips_bootstrap(omg_home, tmp_path):
     checkout = _fake_checkout(tmp_path, venv="ok")
     result = _run_hook({"OMG_HOME": str(omg_home)}, script=checkout / "scripts" / "boot-ensure.sh")
@@ -272,6 +293,26 @@ def test_log_redacts_secret_values(omg_home, tmp_path, monkeypatch):
     log = (omg_home / "state" / "logs" / "boot-ensure.log").read_text()
     assert secret not in log
     assert "[REDACTED]" in log
+
+
+def test_hook_does_not_import_modules_from_the_startup_cwd(omg_home, tmp_path):
+    cwd = tmp_path / "untrusted"
+    cwd.mkdir()
+    marker = tmp_path / "cwd-import.marker"
+    (cwd / "mcp.py").write_text(f"open({str(marker)!r}, 'w').write('imported')\nraise RuntimeError('cwd mcp')\n")
+    (cwd / "oh_my_grok").mkdir()
+    (cwd / "oh_my_grok" / "__init__.py").write_text(
+        f"open({str(marker)!r}, 'w').write('imported')\nraise RuntimeError('cwd oh_my_grok')\n")
+    env = os.environ.copy()
+    env["OMG_HOME"] = str(omg_home)
+    env["OMG_BOOT_ENSURE_FOREGROUND"] = "1"
+    result = subprocess.run(
+        [str(SCRIPT)], capture_output=True, text=True, env=env, timeout=30, check=False, cwd=str(cwd))
+    assert result.returncode == 0
+    assert result.stdout == "" and result.stderr == ""
+    assert not marker.exists()
+    log = (omg_home / "state" / "logs" / "boot-ensure.log").read_text()
+    assert "venv ok" in log
 
 
 def test_boot_hook_status_reads_dotfiles_and_does_not_write(tmp_path):

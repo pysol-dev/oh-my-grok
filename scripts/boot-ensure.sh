@@ -11,6 +11,8 @@ set -u
 
 _boot_ensure_self="$(readlink -f "${BASH_SOURCE[0]}")"
 _boot_ensure_root="$(cd "$(dirname "$_boot_ensure_self")/.." && pwd)"
+# Shell startup may leave cwd in an untrusted checkout. Keep imports on the trusted tree.
+cd "$_boot_ensure_root" || true
 
 _boot_ensure_runtime() {
   if [ -n "${OMG_HOME:-}" ]; then
@@ -31,7 +33,7 @@ _boot_ensure_stamp() {
 
 _boot_ensure_redact() {
   if command -v python3 >/dev/null 2>&1 && [ -f "$_boot_ensure_root/oh_my_grok/redact.py" ]; then
-    PYTHONPATH="$_boot_ensure_root${PYTHONPATH:+:$PYTHONPATH}" python3 -c '
+    PYTHONPATH="$_boot_ensure_root" python3 -P -c '
 import sys
 from oh_my_grok.redact import redact
 sys.stdout.write(redact(sys.stdin.read()))
@@ -63,9 +65,9 @@ _boot_ensure_log() {
 _boot_ensure_venv_ok() {
   local py="$_boot_ensure_root/.venv/bin/python"
   [ -x "$py" ] || return 1
-  "$py" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)' >/dev/null 2>&1 || return 1
-  PYTHONPATH="$_boot_ensure_root${PYTHONPATH:+:$PYTHONPATH}" \
-    "$py" -c 'import mcp, oh_my_grok' >/dev/null 2>&1 || return 1
+  "$py" -P -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)' >/dev/null 2>&1 || return 1
+  PYTHONPATH="$_boot_ensure_root" \
+    "$py" -P -c 'import mcp, oh_my_grok' >/dev/null 2>&1 || return 1
   return 0
 }
 
@@ -119,8 +121,8 @@ _boot_ensure_worker() {
   py="$_boot_ensure_root/.venv/bin/python"
   if [ -x "$py" ]; then
     reason="$(
-      PYTHONPATH="$_boot_ensure_root${PYTHONPATH:+:$PYTHONPATH}" \
-        "$py" -c 'from oh_my_grok.watchdog import ensure_on_invoke; r = ensure_on_invoke(); print(r.get("reason", "unknown"))' \
+      PYTHONPATH="$_boot_ensure_root" \
+        "$py" -P -c 'from oh_my_grok.watchdog import ensure_on_invoke; r = ensure_on_invoke(); print(r.get("reason", "unknown"))' \
         2>/dev/null || echo error
     )"
     reason="$(printf '%s' "$reason" | tr -d '\r' | tail -n 1)"
