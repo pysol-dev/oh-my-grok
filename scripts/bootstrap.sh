@@ -72,17 +72,38 @@ venv_python_runs() {
   [ -x "$py" ] && "$py" -P -c 'import sys' >/dev/null 2>&1
 }
 
+runtime_imports_ok() {
+  local py="$ROOT/.venv/bin/python"
+  [ -x "$py" ] && PYTHONPATH="$ROOT" "$py" -P -c 'import mcp, oh_my_grok' >/dev/null 2>&1
+}
+
+install_runtime_lock() {
+  "$ROOT/.venv/bin/python" -P -m pip install -q --disable-pip-version-check --require-hashes \
+    -r "$ROOT/requirements.lock"
+}
+
 # --- runtime venv ---------------------------------------------------------------------------------------------
 if [ "$CHECK" = 0 ]; then
   if [ -e "$ROOT/.venv/bin/python" ] && ! venv_python_runs "$ROOT/.venv/bin/python"; then
     rm -rf "$ROOT/.venv"
   fi
   [ -x "$ROOT/.venv/bin/python" ] || "$SYS_PY" -P -m venv "$ROOT/.venv"
-  "$ROOT/.venv/bin/python" -P -m pip install -q --disable-pip-version-check --require-hashes -r "$ROOT/requirements.lock"
+  install_runtime_lock
+  # pip treats leftover dist-info as installed even when the package directory is gone.
+  # Repair once: force-reinstall the lock, then recreate the venv if imports still fail.
+  if ! runtime_imports_ok; then
+    "$ROOT/.venv/bin/python" -P -m pip install -q --disable-pip-version-check --require-hashes \
+      --force-reinstall --no-deps -r "$ROOT/requirements.lock" || true
+  fi
+  if ! runtime_imports_ok; then
+    rm -rf "$ROOT/.venv"
+    "$SYS_PY" -P -m venv "$ROOT/.venv"
+    install_runtime_lock
+  fi
 fi
 [ -x "$ROOT/.venv/bin/python" ] || bad ".venv (run scripts/bootstrap.sh)"
 if [ -x "$ROOT/.venv/bin/python" ]; then
-  "$ROOT/.venv/bin/python" -P -c 'import mcp' 2>/dev/null || bad "python package 'mcp' in .venv"
+  runtime_imports_ok || bad "python package 'mcp' in .venv"
 fi
 
 # --- sandbox prerequisite (host package, not installed here) --------------------------------------------------------

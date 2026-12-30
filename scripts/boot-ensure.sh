@@ -12,8 +12,8 @@ set -u
 _boot_ensure_self="$(readlink -f "${BASH_SOURCE[0]}")"
 _boot_ensure_root="$(cd "$(dirname "$_boot_ensure_self")/.." && pwd)"
 # Shell startup may leave cwd in an untrusted checkout. Keep imports on the trusted tree.
-# Do not forward the caller's PYTHONPATH into later Python or bootstrap processes.
-unset PYTHONPATH
+# Do not forward the caller's PYTHONPATH or PYTHONHOME into later Python or bootstrap processes.
+unset PYTHONPATH PYTHONHOME
 cd "$_boot_ensure_root" || true
 
 _boot_ensure_runtime() {
@@ -61,9 +61,9 @@ _boot_ensure_log() {
   local log="$1"
   shift
   local line
-  line="$(printf '%s %s\n' "$(_boot_ensure_stamp)" "$*" | _boot_ensure_redact)"
+  line="$(printf '%s %s' "$(_boot_ensure_stamp)" "$*" | _boot_ensure_redact)"
   _boot_ensure_bound_log "$log"
-  printf '%s' "$line" >> "$log" 2>/dev/null || true
+  printf '%s\n' "$line" >> "$log" 2>/dev/null || true
   chmod 600 "$log" 2>/dev/null || true
 }
 

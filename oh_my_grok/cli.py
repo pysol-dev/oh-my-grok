@@ -105,7 +105,10 @@ def cmd_mcp_command(args) -> int:
 
 # ---------------------------------------------------------------- doctor / migrate
 _BOOT_HOOK_INVOKE = re.compile(
-    r"(?:^|[\s;&|])(?:[^\s;&|]+/)?boot-ensure\.sh(?:\s|$|[;&|<>])"
+    r"(?:^|&&|\|\||;|\||\bthen\b|\bdo\b|\bexec\b)\s*"
+    r"(?:command\s+|builtin\s+)?"
+    r"(?:['\"])?(?:[^\s'\";|&]+/)?scripts/boot-ensure\.sh(?:['\"])?"
+    r"(?:\s|$|[;&|<>])"
 )
 
 

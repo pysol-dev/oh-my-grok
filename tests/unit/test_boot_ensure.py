@@ -118,6 +118,10 @@ def test_foreground_prints_nothing(omg_home, tmp_path):
     log = (omg_home / "state" / "logs" / "boot-ensure.log").read_text()
     assert "venv ok" in log
     assert "T" in log.splitlines()[0]
+    assert log.endswith("\n")
+    assert all(line for line in log.splitlines())
+    assert "boot-ensure start" in log.splitlines()[0]
+    assert log.splitlines()[-1].endswith("boot-ensure done")
 
 
 def test_missing_venv_runs_bootstrap(omg_home, tmp_path):
@@ -142,6 +146,7 @@ def test_bootstrap_recreates_an_executable_venv_that_cannot_run(tmp_path):
     (repo / "scripts").mkdir(parents=True)
     shutil.copy(ROOT / "scripts" / "bootstrap.sh", repo / "scripts" / "bootstrap.sh")
     shutil.copy(ROOT / "requirements.lock", repo / "requirements.lock")
+    shutil.copytree(ROOT / "oh_my_grok", repo / "oh_my_grok", ignore=shutil.ignore_patterns("__pycache__"))
     bindir = repo / ".venv" / "bin"
     bindir.mkdir(parents=True)
     broken = bindir / "python"
@@ -156,6 +161,36 @@ def test_bootstrap_recreates_an_executable_venv_that_cannot_run(tmp_path):
         capture_output=True, text=True, timeout=30, check=False)
     assert probe.returncode == 0, probe.stderr
     assert "repo/.venv" in probe.stdout.replace("\\", "/")
+
+
+def test_bootstrap_repairs_metadata_only_mcp_install(tmp_path):
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    shutil.copy(ROOT / "scripts" / "bootstrap.sh", repo / "scripts" / "bootstrap.sh")
+    shutil.copy(ROOT / "requirements.lock", repo / "requirements.lock")
+    shutil.copytree(ROOT / "oh_my_grok", repo / "oh_my_grok", ignore=shutil.ignore_patterns("__pycache__"))
+    first = subprocess.run(
+        [str(repo / "scripts" / "bootstrap.sh"), "--no-tools"],
+        capture_output=True, text=True, timeout=180, check=False)
+    assert first.returncode == 0, first.stderr
+    site = next((repo / ".venv" / "lib").glob("python3*/site-packages"))
+    mcp_dir = site / "mcp"
+    assert mcp_dir.is_dir()
+    dist = next(site.glob("mcp-*.dist-info"))
+    shutil.rmtree(mcp_dir)
+    assert dist.is_dir()
+    broken = subprocess.run(
+        [str(repo / ".venv" / "bin" / "python"), "-P", "-c", "import mcp"],
+        capture_output=True, text=True, timeout=30, check=False)
+    assert broken.returncode != 0
+    repaired = subprocess.run(
+        [str(repo / "scripts" / "bootstrap.sh"), "--no-tools"],
+        capture_output=True, text=True, timeout=180, check=False)
+    assert repaired.returncode == 0, repaired.stderr
+    probe = subprocess.run(
+        [str(repo / ".venv" / "bin" / "python"), "-P", "-c", "import mcp"],
+        capture_output=True, text=True, timeout=30, check=False)
+    assert probe.returncode == 0, probe.stderr
 
 
 def test_healthy_venv_skips_bootstrap(omg_home, tmp_path):
@@ -305,6 +340,21 @@ def test_log_redacts_secret_values(omg_home, tmp_path, monkeypatch):
     assert "[REDACTED]" in log
 
 
+def test_foreground_hook_ignores_pythonhome(omg_home, tmp_path):
+    hostile = tmp_path / "pythonhome"
+    hostile.mkdir()
+    env = os.environ.copy()
+    env["OMG_HOME"] = str(omg_home)
+    env["OMG_BOOT_ENSURE_FOREGROUND"] = "1"
+    env["PYTHONHOME"] = str(hostile)
+    result = subprocess.run(
+        [str(SCRIPT)], capture_output=True, text=True, env=env, timeout=30, check=False)
+    assert result.returncode == 0
+    assert result.stdout == "" and result.stderr == ""
+    log = (omg_home / "state" / "logs" / "boot-ensure.log").read_text()
+    assert "venv ok" in log
+
+
 def test_hook_does_not_import_modules_from_the_startup_cwd(omg_home, tmp_path):
     cwd = tmp_path / "untrusted"
     hostile = tmp_path / "hostile-pythonpath"
@@ -342,6 +392,9 @@ def test_boot_hook_status_reads_dotfiles_and_does_not_write(tmp_path):
     bashrc.write_text("# " + HOOK_LINE + "\n")
     commented = boot_hook_status(tmp_path)
     assert commented["status"] == "WARN"
+    bashrc.write_text("echo boot-ensure.sh installed\n")
+    echoed = boot_hook_status(tmp_path)
+    assert echoed["status"] == "WARN"
     bashrc.write_text(HOOK_LINE + "\n")
     present = boot_hook_status(tmp_path)
     assert present["status"] == "PASS" and ".bashrc" in present["detail"]
