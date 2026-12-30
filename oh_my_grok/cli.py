@@ -107,6 +107,8 @@ def cmd_mcp_command(args) -> int:
 # ---------------------------------------------------------------- doctor / migrate
 _BOOT_HOOK_SCRIPT = "scripts/boot-ensure.sh"
 _BOOT_HOOK_PREFIXES = frozenset({"bash", "sh", "source", ".", "exec", "command", "builtin", "nohup", "env"})
+_BOOT_HOOK_BREAKS = frozenset({";", "&&", "||", "|", "&", "then", "do", "else", "elif"})
+_BOOT_HOOK_SKIP = frozenset({"if", "while", "until", "!", "{", "}"})
 
 
 def _shell_code(line: str) -> str:
@@ -154,7 +156,7 @@ def _segment_invokes_boot_ensure(words: list[str]) -> bool:
     index = 0
     while index < len(words):
         word = words[index]
-        if word in {"(", ")"}:
+        if word in {"(", ")"} or word in _BOOT_HOOK_SKIP:
             index += 1
             continue
         if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", word):
@@ -167,7 +169,7 @@ def _segment_invokes_boot_ensure(words: list[str]) -> bool:
             elif index < len(words) and words[index].startswith("-"):
                 index += 1
             continue
-        if word in _BOOT_HOOK_PREFIXES:
+        if word in _BOOT_HOOK_PREFIXES or word.rsplit("/", 1)[-1] in {"bash", "sh"}:
             index += 1
             continue
         return _is_boot_script(word)
@@ -178,7 +180,7 @@ def _line_invokes_boot_ensure(line: str) -> bool:
     tokens = _shell_tokens(_shell_code(line))
     segment: list[str] = []
     for token in tokens + [";"]:
-        if token in {";", "&&", "||", "|", "&"}:
+        if token in _BOOT_HOOK_BREAKS:
             if _segment_invokes_boot_ensure(segment):
                 return True
             segment = []

@@ -10,6 +10,8 @@ logs/
 *.log
 # environments / caches
 .venv/
+.venv.bootstrap-aside/
+.venv.bootstrap-new/
 .bootstrap.lock
 __pycache__/
 *.pyc

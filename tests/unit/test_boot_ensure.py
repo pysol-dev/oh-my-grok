@@ -9,6 +9,8 @@ import subprocess
 import time
 from pathlib import Path
 
+import pytest
+
 from oh_my_grok.cli import boot_hook_status
 from oh_my_grok.paths import get_paths
 
@@ -145,6 +147,7 @@ def test_bootstrap_recreates_an_executable_venv_that_cannot_run(tmp_path):
     repo = tmp_path / "repo"
     (repo / "scripts").mkdir(parents=True)
     shutil.copy(ROOT / "scripts" / "bootstrap.sh", repo / "scripts" / "bootstrap.sh")
+    shutil.copy(ROOT / "scripts" / "runtime_venv_health.py", repo / "scripts" / "runtime_venv_health.py")
     shutil.copy(ROOT / "requirements.lock", repo / "requirements.lock")
     shutil.copytree(ROOT / "oh_my_grok", repo / "oh_my_grok", ignore=shutil.ignore_patterns("__pycache__"))
     bindir = repo / ".venv" / "bin"
@@ -167,6 +170,7 @@ def test_bootstrap_repairs_metadata_only_mcp_install(tmp_path):
     repo = tmp_path / "repo"
     (repo / "scripts").mkdir(parents=True)
     shutil.copy(ROOT / "scripts" / "bootstrap.sh", repo / "scripts" / "bootstrap.sh")
+    shutil.copy(ROOT / "scripts" / "runtime_venv_health.py", repo / "scripts" / "runtime_venv_health.py")
     shutil.copy(ROOT / "requirements.lock", repo / "requirements.lock")
     shutil.copytree(ROOT / "oh_my_grok", repo / "oh_my_grok", ignore=shutil.ignore_patterns("__pycache__"))
     first = subprocess.run(
@@ -197,6 +201,7 @@ def _temp_runtime_repo(tmp_path: Path) -> Path:
     repo = tmp_path / "repo"
     (repo / "scripts").mkdir(parents=True)
     shutil.copy(ROOT / "scripts" / "bootstrap.sh", repo / "scripts" / "bootstrap.sh")
+    shutil.copy(ROOT / "scripts" / "runtime_venv_health.py", repo / "scripts" / "runtime_venv_health.py")
     shutil.copy(ROOT / "scripts" / "boot-ensure.sh", repo / "scripts" / "boot-ensure.sh")
     os.chmod(repo / "scripts" / "boot-ensure.sh", 0o755)
     shutil.copy(ROOT / "requirements.lock", repo / "requirements.lock")
@@ -255,6 +260,94 @@ def test_offline_repair_failure_restores_the_previous_venv(tmp_path):
         [str(repo / ".venv" / "bin" / "python"), "-P", "-c", "import pytest"],
         capture_output=True, text=True, timeout=30, check=False)
     assert pytest_still.returncode == 0, pytest_still.stderr
+
+
+def _break_venv_python(repo: Path) -> None:
+    py = repo / ".venv" / "bin" / "python"
+    py.unlink()
+    py.write_text("#!/usr/bin/env bash\nexit 1\n")
+    py.chmod(0o755)
+
+
+def test_staged_rebuild_rewrites_venv_paths(tmp_path):
+    repo = _temp_runtime_repo(tmp_path)
+    _break_venv_python(repo)
+    rebuilt = subprocess.run(
+        [str(repo / "scripts" / "bootstrap.sh"), "--no-tools"],
+        capture_output=True, text=True, timeout=180, check=False)
+    assert rebuilt.returncode == 0, rebuilt.stderr
+    pip = (repo / ".venv" / "bin" / "pip").read_text().splitlines()[0]
+    assert str(repo / ".venv" / "bin") in pip
+    assert ".venv.bootstrap-new" not in pip
+    cfg = (repo / ".venv" / "pyvenv.cfg").read_text()
+    assert str(repo / ".venv") in cfg
+    assert ".venv.bootstrap-new" not in cfg
+    assert not (repo / ".venv.bootstrap-new").exists()
+    assert not (repo / ".venv.bootstrap-aside").exists()
+
+
+@pytest.mark.parametrize("step", ["after-staging", "mid-install", "after-move-aside", "after-swap"])
+def test_killed_rebuild_recovers_without_looping(tmp_path, step):
+    repo = _temp_runtime_repo(tmp_path)
+    marker = repo / ".venv" / "keep-me"
+    marker.write_text("original\n")
+    _break_venv_python(repo)
+    env = os.environ.copy()
+    env["OMG_BOOTSTRAP_PAUSE_AT"] = step
+    proc = subprocess.Popen(
+        [str(repo / "scripts" / "bootstrap.sh"), "--no-tools"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+    pause = repo / ".bootstrap-pause"
+    deadline = time.time() + 120
+    while time.time() < deadline and not pause.exists():
+        if proc.poll() is not None:
+            break
+        time.sleep(0.05)
+    if not pause.exists():
+        proc.kill()
+        _stdout, stderr = proc.communicate(timeout=10)
+        raise AssertionError(stderr or "bootstrap exited before pause")
+    proc.kill()
+    proc.wait(timeout=10)
+    pause.unlink()
+    if step in {"after-staging", "mid-install"}:
+        assert marker.read_text() == "original\n"
+    elif step == "after-move-aside":
+        assert (repo / ".venv.bootstrap-aside" / "keep-me").read_text() == "original\n"
+    recovered = subprocess.run(
+        [str(repo / "scripts" / "bootstrap.sh"), "--no-tools"],
+        capture_output=True, text=True, timeout=180, check=False)
+    assert recovered.returncode == 0, recovered.stderr
+    probe = subprocess.run(
+        [str(repo / ".venv" / "bin" / "python"), "-P", "-c", "import mcp"],
+        capture_output=True, text=True, timeout=30, check=False)
+    assert probe.returncode == 0, probe.stderr
+    assert not (repo / ".venv.bootstrap-aside").exists()
+    assert not (repo / ".venv.bootstrap-new").exists()
+    again = subprocess.run(
+        [str(repo / "scripts" / "bootstrap.sh"), "--no-tools"],
+        capture_output=True, text=True, timeout=180, check=False)
+    assert again.returncode == 0, again.stderr
+
+
+def test_extra_package_pip_conflict_does_not_rebuild(tmp_path):
+    repo = _temp_runtime_repo(tmp_path)
+    marker = repo / ".venv" / "keep-me"
+    marker.write_text("healthy\n")
+    site = next((repo / ".venv" / "lib").glob("python3*/site-packages"))
+    dist = site / "extra_conflict-1.0.dist-info"
+    dist.mkdir()
+    (dist / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: extra-conflict\nVersion: 1.0\nRequires-Dist: mcp==0.0.1\n")
+    (dist / "INSTALLER").write_text("pip\n")
+    (dist / "RECORD").write_text(
+        "extra_conflict-1.0.dist-info/METADATA,,\nextra_conflict-1.0.dist-info/INSTALLER,,\n")
+    result = subprocess.run(
+        [str(repo / "scripts" / "bootstrap.sh"), "--no-tools"],
+        capture_output=True, text=True, timeout=180, check=False)
+    assert result.returncode == 0, result.stderr
+    assert "warning: pip check conflict outside requirements.lock" in result.stderr
+    assert marker.read_text() == "healthy\n"
 
 
 def test_healthy_venv_skips_bootstrap(omg_home, tmp_path):
@@ -406,8 +499,10 @@ def test_log_redacts_secret_values(omg_home, tmp_path, monkeypatch):
 
 def test_checkout_cd_failure_logs_and_exits_zero():
     text = SCRIPT.read_text()
-    assert 'if ! cd "$_boot_ensure_root"; then' in text
+    assert 'cd "$_boot_ensure_root" 2>/dev/null' in text
     assert "checkout cd failed" in text
+    assert "umask 077" in text
+    assert "chmod 600" in text
     assert "exit 0" in text
 
 
@@ -478,6 +573,8 @@ def test_boot_hook_status_reads_dotfiles_and_does_not_write(tmp_path):
         "( /opt/omg/scripts/boot-ensure.sh )",
         "nice /opt/omg/scripts/boot-ensure.sh",
         '"/tmp/my omg/scripts/boot-ensure.sh"',
+        "/bin/bash /opt/omg/scripts/boot-ensure.sh",
+        "if [ -x /opt/omg/scripts/boot-ensure.sh ]; then /opt/omg/scripts/boot-ensure.sh; fi",
     ):
         bashrc.write_text(line + "\n")
         assert boot_hook_status(tmp_path)["status"] == "PASS", line

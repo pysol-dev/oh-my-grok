@@ -8,9 +8,10 @@
 # Honors OMG_HOME / OMO_HOME, OMG_CONFIG_DIR / OMO_CONFIG_DIR, OMG_WATCHDOG_AUTOSTART=0,
 # and state/watchdog/stop. Does not clear the stop marker. Does not edit dotfiles.
 set -u
+umask 077
 
 _boot_ensure_self="$(readlink -f "${BASH_SOURCE[0]}")"
-_boot_ensure_root="$(cd "$(dirname "$_boot_ensure_self")/.." && pwd)"
+_boot_ensure_root="$(cd "$(dirname "$_boot_ensure_self")/.." 2>/dev/null && pwd)" || _boot_ensure_root=""
 # Shell startup may leave cwd in an untrusted checkout. Keep imports on the trusted tree.
 # Do not forward the caller's PYTHONPATH or PYTHONHOME into later Python or bootstrap processes.
 unset PYTHONPATH PYTHONHOME
@@ -25,11 +26,13 @@ _boot_ensure_runtime() {
   fi
 }
 
-if ! cd "$_boot_ensure_root"; then
+if [ -z "$_boot_ensure_root" ] || ! cd "$_boot_ensure_root" 2>/dev/null; then
   _boot_ensure_cd_home="$(_boot_ensure_runtime)"
   mkdir -p "$_boot_ensure_cd_home/state/logs" 2>/dev/null || true
+  _boot_ensure_cd_log="$_boot_ensure_cd_home/state/logs/boot-ensure.log"
   printf '%s checkout cd failed\n' "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" \
-    >> "$_boot_ensure_cd_home/state/logs/boot-ensure.log" 2>/dev/null || true
+    >> "$_boot_ensure_cd_log" 2>/dev/null || true
+  chmod 600 "$_boot_ensure_cd_log" 2>/dev/null || true
   if [ "${BASH_SOURCE[0]}" != "$0" ]; then
     return 0
   fi
@@ -81,8 +84,8 @@ _boot_ensure_venv_ok() {
   local py="$_boot_ensure_root/.venv/bin/python"
   [ -x "$py" ] || return 1
   "$py" -P -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)' >/dev/null 2>&1 || return 1
-  "$py" -I -c 'import mcp' >/dev/null 2>&1 || return 1
-  "$py" -I -m pip check >/dev/null 2>&1 || return 1
+  "$py" -I "$_boot_ensure_root/scripts/runtime_venv_health.py" \
+    "$_boot_ensure_root/requirements.lock" >/dev/null 2>&1 || return 1
   return 0
 }
 

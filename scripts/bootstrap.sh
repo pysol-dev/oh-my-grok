@@ -72,12 +72,14 @@ venv_python_runs() {
   [ -x "$py" ] && "$py" -P -c 'import sys' >/dev/null 2>&1
 }
 
-runtime_deps_ok() {
-  local py="$ROOT/.venv/bin/python"
+runtime_tree_ok() {
+  local py="$1/bin/python"
   venv_python_runs "$py" || return 1
-  "$py" -P -c 'import mcp' >/dev/null 2>&1 || return 1
-  "$py" -P -m pip check >/dev/null 2>&1 || return 1
-  return 0
+  "$py" -P "$ROOT/scripts/runtime_venv_health.py" "$ROOT/requirements.lock" >/dev/null
+}
+
+runtime_deps_ok() {
+  runtime_tree_ok "$ROOT/.venv"
 }
 
 runtime_dep_failure() {
@@ -86,16 +88,21 @@ runtime_dep_failure() {
     printf '%s\n' "python"
     return 0
   fi
-  if ! "$py" -P -c 'import mcp' >/dev/null 2>&1; then
-    printf '%s\n' "mcp"
-    return 0
-  fi
-  detail="$("$py" -P -m pip check 2>&1 || true)"
+  detail="$("$py" -P "$ROOT/scripts/runtime_venv_health.py" "$ROOT/requirements.lock" 2>/dev/null || true)"
   if [ -n "$detail" ]; then
     printf '%s\n' "$detail" | head -n 1
     return 0
   fi
   printf '%s\n' "runtime dependencies"
+}
+
+bootstrap_pause() {
+  local step="$1"
+  [ "${OMG_BOOTSTRAP_PAUSE_AT:-}" = "$step" ] || return 0
+  printf '%s\n' "$step" > "$ROOT/.bootstrap-pause"
+  while [ -f "$ROOT/.bootstrap-pause" ]; do
+    sleep 0.05
+  done
 }
 
 checkout_import_ok() {
@@ -104,61 +111,114 @@ checkout_import_ok() {
 }
 
 install_runtime_lock() {
-  "$ROOT/.venv/bin/python" -P -m pip install -q --disable-pip-version-check --require-hashes \
+  local py="$1"
+  "$py" -P -m pip install -q --disable-pip-version-check --require-hashes \
     -r "$ROOT/requirements.lock"
 }
 
-# Move a venv aside, build a replacement, and restore the old tree if the rebuild fails.
-# The aside copy is deleted only after the new venv passes the dependency health check.
-rebuild_venv() {
-  local dest="$1" aside
-  aside="${dest}.bootstrap-aside"
-  if [ -e "$aside" ] && [ ! -e "$dest" ]; then
-    mv "$aside" "$dest"
-  fi
-  if [ -e "$dest" ]; then
-    rm -rf "$aside"
-    mv "$dest" "$aside"
-  fi
-  if "$SYS_PY" -P -m venv "$dest" && "$dest/bin/python" -P -m pip install -q --disable-pip-version-check \
-      --require-hashes -r "$ROOT/requirements.lock" && [ -x "$dest/bin/python" ] \
-      && "$dest/bin/python" -P -c 'import mcp' >/dev/null 2>&1 \
-      && "$dest/bin/python" -P -m pip check >/dev/null 2>&1; then
+# Restore a venv saved by an interrupted swap. Drop a leftover staging tree.
+# The aside copy is removed only when the live venv already passes the health check.
+recover_runtime_venv() {
+  local live="$ROOT/.venv" aside="$ROOT/.venv.bootstrap-aside" staging="$ROOT/.venv.bootstrap-new"
+  rm -rf "$staging"
+  [ -e "$aside" ] || return 0
+  if runtime_tree_ok "$live"; then
     rm -rf "$aside"
     return 0
   fi
-  rm -rf "$dest"
-  if [ -e "$aside" ]; then
-    mv "$aside" "$dest"
+  if [ -e "$live" ]; then
+    rm -rf "$live"
   fi
-  return 1
+  mv "$aside" "$live"
+}
+
+# Build the replacement away from the live venv. Swap only after the staging tree is healthy.
+# venv shebangs and pyvenv.cfg record the staging path, so rewrite them after the rename.
+rebuild_venv() {
+  local live="$ROOT/.venv" aside="$ROOT/.venv.bootstrap-aside" staging="$ROOT/.venv.bootstrap-new"
+  rm -rf "$staging"
+  bootstrap_pause after-staging-dir
+  if ! "$SYS_PY" -P -m venv "$staging"; then
+    rm -rf "$staging"
+    return 1
+  fi
+  bootstrap_pause after-staging
+  bootstrap_pause mid-install
+  if ! install_runtime_lock "$staging/bin/python" || ! runtime_tree_ok "$staging"; then
+    rm -rf "$staging"
+    return 1
+  fi
+  if [ -e "$live" ]; then
+    if [ -e "$aside" ] && runtime_tree_ok "$live"; then
+      rm -rf "$aside"
+    elif [ -e "$aside" ]; then
+      rm -rf "$staging"
+      return 1
+    fi
+    mv "$live" "$aside"
+    bootstrap_pause after-move-aside
+  fi
+  mv "$staging" "$live"
+  bootstrap_pause after-swap
+  # venv --upgrade rewrites pyvenv.cfg but leaves staging paths in shebangs and activate.
+  "$SYS_PY" -P -m venv --upgrade "$live" || true
+  "$SYS_PY" -P - "$staging" "$live" <<'PY'
+import sys
+from pathlib import Path
+old, new = sys.argv[1].encode(), sys.argv[2].encode()
+root = Path(sys.argv[2])
+paths = [root / "pyvenv.cfg"]
+bindir = root / "bin"
+if bindir.is_dir():
+    paths.extend(bindir.iterdir())
+for path in paths:
+    if not path.is_file() or path.is_symlink():
+        continue
+    data = path.read_bytes()
+    if old in data:
+        path.write_bytes(data.replace(old, new))
+PY
+  if ! runtime_tree_ok "$live"; then
+    rm -rf "$live"
+    if [ -e "$aside" ]; then
+      mv "$aside" "$live"
+    fi
+    return 1
+  fi
+  if [ -e "$aside" ] && runtime_tree_ok "$live"; then
+    rm -rf "$aside"
+  fi
+  return 0
 }
 
 # --- runtime venv ---------------------------------------------------------------------------------------------
 if [ "$CHECK" = 0 ]; then
-  if [ -e "$ROOT/.venv/bin/python" ] && ! venv_python_runs "$ROOT/.venv/bin/python"; then
-    rebuild_venv "$ROOT/.venv" || true
-  elif [ ! -x "$ROOT/.venv/bin/python" ]; then
-    "$SYS_PY" -P -m venv "$ROOT/.venv"
-  fi
-  if [ -x "$ROOT/.venv/bin/python" ]; then
-    install_runtime_lock || true
-  fi
-  # pip treats leftover dist-info as installed even when the package directory is gone.
-  # Repair third-party deps only. A checkout import error must not rebuild the venv.
-  if [ -x "$ROOT/.venv/bin/python" ] && ! runtime_deps_ok; then
-    "$ROOT/.venv/bin/python" -P -m pip install -q --disable-pip-version-check --require-hashes \
-      --force-reinstall --no-deps -r "$ROOT/requirements.lock" || true
-  fi
-  if ! runtime_deps_ok; then
-    rebuild_venv "$ROOT/.venv" || true
+  recover_runtime_venv
+  if runtime_deps_ok; then
+    install_runtime_lock "$ROOT/.venv/bin/python" || true
+  else
+    # Repair in place when the interpreter still runs. A stub or a failed repair uses staging.
+    if venv_python_runs "$ROOT/.venv/bin/python"; then
+      install_runtime_lock "$ROOT/.venv/bin/python" || true
+      if ! runtime_deps_ok; then
+        "$ROOT/.venv/bin/python" -P -m pip install -q --disable-pip-version-check --require-hashes \
+          --force-reinstall --no-deps -r "$ROOT/requirements.lock" || true
+      fi
+    fi
+    if ! runtime_deps_ok; then
+      rebuild_venv || true
+    fi
   fi
 fi
 [ -x "$ROOT/.venv/bin/python" ] || bad ".venv (run scripts/bootstrap.sh)"
 if [ -x "$ROOT/.venv/bin/python" ]; then
   if ! runtime_deps_ok; then
     bad "python package '$(runtime_dep_failure)' in .venv"
-  elif ! checkout_import_ok; then
+  else
+    "$ROOT/.venv/bin/python" -P "$ROOT/scripts/runtime_venv_health.py" "$ROOT/requirements.lock" \
+      >/dev/null || true
+  fi
+  if runtime_deps_ok && ! checkout_import_ok; then
     say "warning: oh_my_grok failed to import from $ROOT; leaving the runtime venv unchanged" >&2
   fi
 fi
