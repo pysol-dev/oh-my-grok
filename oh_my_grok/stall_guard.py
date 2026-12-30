@@ -7,8 +7,13 @@ code. On a job that is not ``done``, ``failed``, or ``cancelled`` it reports:
 - any other non-terminal task, or a ``pending`` / ``sending`` / ``retry_wait`` dispatch, idle for
   ``stall_guard_stale_seconds`` (default 15 minutes)
 - a live-fixture harness log under ``state/logs`` whose name contains ``live`` or ``fixture``, whose
-  last result token is ``TIMEOUT``, and whose mtime is inside ``stall_guard_log_window_seconds``
-  (default one day). The body does not also have to contain those words.
+  last result token is ``TIMEOUT``, and whose recorded time is inside ``stall_guard_log_window_seconds``
+  (default one day). The recorded time is a timestamp carried in the log, then a ``YYYYMMDD-HHMM``
+  timestamp in the filename, read as UTC. ``omg test live --json`` stores the time as ``created_at`` on
+  each gate. If neither can be parsed, the file mtime is the fallback. A time that was parsed and falls
+  outside the window is not an alert. The body does not also have to contain those words. The dedupe
+  identity stays ``live_fixture_timeout:<name>``. A delivered alert still stamped with the file mtime is
+  not sent again when the log's recorded time is at or before that alert.
 
 A ``working`` task with an unexpired lease is not stale. A ``queued`` task is not stale while every
 unfinished dependency is still non-terminal (queued, dispatched, awaiting resume, working, submitted,
@@ -40,9 +45,21 @@ from .states import JOB_TERMINAL, TASK_TERMINAL
 _UNSUCCESSFUL = frozenset({"failed", "rejected", "cancelled"})
 
 _RESULT = re.compile(r"\b(TIMEOUT|PASSED|FAILED|NOT RUN)\b")
+# live-fixture-20261113-1405.json and the same stamp with seconds.
+_FILENAME_STAMP = re.compile(r"(?<![0-9])(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})?(?![0-9])")
+# A top-level record time is the log's own clock. The live harness has none; it puts
+# db.utcnow on each gate as created_at. Activity keys are used only when no record key parses.
+_RECORD_KEYS = (
+    "recorded_at", "finished_at", "ended_at", "completed_at", "generated_at", "written_at",
+    "timestamp", "time", "ts",
+)
+_ACTIVITY_KEYS = ("created_at", "updated_at", "started_at")
+_CLOCK_KEYS = frozenset(_RECORD_KEYS + _ACTIVITY_KEYS)
 _ANOMALY_COUNTS = ("expired_leases", "uncertain_sends", "rewakes", "blocked")
 _OPEN_DISPATCH = ("pending", "sending", "retry_wait")
 _SKIP_LOG_PREFIXES = ("watchdog.log", "hook_serve")
+_STAMP_BYTES = 1_048_576
+_WALK_DEPTH = 8
 
 
 def _age_seconds(iso: str | None, now: float) -> float | None:
@@ -109,10 +126,18 @@ def act(engine: Engine, findings: list[dict], *, now: float, wake: bool) -> dict
     hook = _hephaestus_configured(engine) if wake else False
     for finding in findings:
         previous = _previous(engine, finding["identity"])
-        same = previous if previous and previous.get("state") == finding["state"] else None
-        if same and same.get("delivered"):
+        if previous and previous.get("state") == finding["state"] and previous.get("delivered"):
             counts["deduped"] += 1
             continue
+        if _legacy_log_covers(previous, finding):
+            attempts = previous.get("attempts") if previous else 0
+            if isinstance(attempts, bool) or not isinstance(attempts, int):
+                attempts = 0
+            _record(engine, finding, now=now, reason="migrated", sent=False, delivered=True, shadow=False,
+                    attempts=attempts)
+            counts["deduped"] += 1
+            continue
+        same = previous if previous and previous.get("state") == finding["state"] else None
         if not wake:
             if same and same.get("shadow"):
                 counts["deduped"] += 1
@@ -328,11 +353,19 @@ def _one_log(path: Path, *, root: Path, now: float, window: float) -> dict | Non
             return None
         if not resolved.is_file():
             return None
-        modified = resolved.stat().st_mtime
+        st = resolved.stat()
     except OSError:
         return None
-    if now - modified > window:
+    # Content, then the filename. None means neither parsed, so the mtime is the clock.
+    recorded = _recorded_clock(name, _read_prefix(resolved))
+    if recorded is None:
+        if now - st.st_mtime > window:
+            return None
+        state = f"{name}:{st.st_mtime_ns}"
+    elif now - recorded.timestamp() > window:
         return None
+    else:
+        state = f"{name}:recorded:{_clock_token(recorded)}"
     text = _tail(resolved)
     if text is None:
         return None
@@ -343,13 +376,155 @@ def _one_log(path: Path, *, root: Path, now: float, window: float) -> dict | Non
     described = "live" in text.lower() or "fixture" in text.lower()
     if not named and not described:
         return None
-    stamp = resolved.stat().st_mtime_ns
     return {
         "identity": f"live_fixture_timeout:{name}",
-        "state": f"{name}:{stamp}",
+        "state": state,
         "criterion": "live_fixture_timeout",
         "log": name,
     }
+
+
+def _recorded_clock(name: str, text: str | None) -> datetime | None:
+    """In-content timestamp, else the filename stamp. ``None`` when neither parses.
+
+    A parsed value is timezone-aware UTC. Naive text is read as UTC, matching ``db.utcnow``
+    consumers. The caller falls back to mtime only when this returns ``None``; a parsed time
+    outside the window is not an alert.
+    """
+    if text:
+        content = _content_clock(text)
+        if content is not None:
+            return content
+    return _filename_clock(name)
+
+
+def _content_clock(text: str) -> datetime | None:
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        return None
+    if isinstance(payload, dict):
+        for key in _RECORD_KEYS:
+            if key not in payload:
+                continue
+            parsed = _parse_clock(payload[key])
+            if parsed is not None:
+                return parsed
+    found: list[datetime] = []
+    _walk_clocks(payload, found, 0)
+    if not found:
+        return None
+    return max(found)
+
+
+def _walk_clocks(node: object, found: list[datetime], depth: int) -> None:
+    if depth > _WALK_DEPTH:
+        return
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if isinstance(key, str) and key in _CLOCK_KEYS:
+                parsed = _parse_clock(value)
+                if parsed is not None:
+                    found.append(parsed)
+            _walk_clocks(value, found, depth + 1)
+    elif isinstance(node, list):
+        for item in node:
+            _walk_clocks(item, found, depth + 1)
+
+
+def _filename_clock(name: str) -> datetime | None:
+    found = None
+    for match in _FILENAME_STAMP.finditer(name):
+        year, month, day, hour, minute, second = match.groups()
+        try:
+            found = datetime(
+                int(year), int(month), int(day), int(hour), int(minute), int(second or 0), tzinfo=UTC)
+        except ValueError:
+            continue
+    return found
+
+
+def _parse_clock(value: object) -> datetime | None:
+    """Parse one timestamp as timezone-aware UTC. ``None`` when it is not a time."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+        # NaN fails the range check. Values outside unix seconds are not timestamps.
+        if not 1_000_000_000 <= number <= 10_000_000_000:
+            return None
+        return datetime.fromtimestamp(number, UTC)
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def _clock_token(parsed: datetime) -> str:
+    return parsed.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _read_prefix(path: Path, limit: int = _STAMP_BYTES) -> str | None:
+    try:
+        with path.open("rb") as handle:
+            blob = handle.read(limit)
+    except OSError:
+        return None
+    return blob.decode("utf-8", "replace")
+
+
+def _legacy_mtime_state(state: object, name: str) -> bool:
+    if not isinstance(state, str):
+        return False
+    prefix = f"{name}:"
+    if not state.startswith(prefix):
+        return False
+    return state[len(prefix):].isdigit()
+
+
+def _state_recorded_unix(state: str, name: str) -> float | None:
+    prefix = f"{name}:recorded:"
+    if not state.startswith(prefix):
+        return None
+    parsed = _parse_clock(state[len(prefix):])
+    if parsed is None:
+        return None
+    return parsed.timestamp()
+
+
+def _legacy_log_covers(previous: dict | None, finding: dict) -> bool:
+    """A delivered mtime stamp covers this log when the recorded time is not a newer run.
+
+    The identity ``live_fixture_timeout:<name>`` is unchanged. Alerts already sent with
+    ``<name>:<mtime_ns>`` are not sent again for a recorded time at or before ``at``.
+    """
+    if not previous or not previous.get("delivered"):
+        return False
+    if finding.get("criterion") != "live_fixture_timeout":
+        return False
+    name = finding.get("log")
+    state = finding.get("state")
+    if not isinstance(name, str) or not isinstance(state, str):
+        return False
+    if not _legacy_mtime_state(previous.get("state"), name):
+        return False
+    recorded = _state_recorded_unix(state, name)
+    if recorded is None:
+        return False
+    sent_at = previous.get("at")
+    if isinstance(sent_at, bool) or not isinstance(sent_at, (int, float)):
+        return True
+    return recorded <= float(sent_at)
 
 
 def _tail(path: Path) -> str | None:
