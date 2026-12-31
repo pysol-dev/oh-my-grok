@@ -1202,6 +1202,11 @@ def _restic_version(binary: Path) -> str:
     return (cp.stdout or "") + (cp.stderr or "")
 
 
+# Doctor must finish well inside the CLI's 90s subprocess budget. Repository lock
+# listing uses this cap instead of the 10-minute backup timeout.
+DOCTOR_RESTIC_TIMEOUT = 12.0
+
+
 def doctor_report(paths: Paths | None = None, *, now: float | None = None,
                   runner: Runner | None = None) -> list[dict[str, Any]]:
     """Checks for ``omg doctor``. WARN and SKIP keep ``ok`` true so they do not fail the command."""
@@ -1265,7 +1270,8 @@ def doctor_report(paths: Paths | None = None, *, now: float | None = None,
             checks.append(_check("backup_repo", True, str(repo)))
             checks.append(_check("backup_files", True, "no file >= 15 MiB"))
         checks.append(_check("backup_store_size", True, f"bytes={total}"))
-        checks.append(_lock_check(paths, repo, policy, now=now, runner=runner))
+        checks.append(_lock_check(paths, repo, policy, now=now, runner=runner,
+                                 timeout=DOCTOR_RESTIC_TIMEOUT))
     consecutive, efbig, recent_failure = _failure_view(paths)
     if recent_failure or efbig or consecutive >= 3:
         reason = "recent efbig" if efbig else "recent backup failure"
@@ -1334,13 +1340,14 @@ def _backup_age_check(paths: Paths, policy: dict, now: float) -> dict[str, Any]:
 
 
 def _lock_check(paths: Paths, repo: Path, policy: dict, *, now: float | None,
-                runner: Runner | None) -> dict[str, Any]:
+                runner: Runner | None, timeout: float | None = None) -> dict[str, Any]:
     raw = os.environ.get(PASSWORD_ENV) or ""
     if len(raw) < MIN_PASSWORD_CHARS:
         return _check("backup_locks", True, "not read (password unset)", "WARN")
     moment = time.time() if now is None else now
+    limit = float(timeout) if timeout is not None else _timeout(policy)
     try:
-        locks = list_locks(paths, repo, password=require_password(), timeout=_timeout(policy), runner=runner)
+        locks = list_locks(paths, repo, password=require_password(), timeout=limit, runner=runner)
     except BackupFailed as exc:
         return _check("backup_locks", True, f"not read ({exc.reason})", "WARN")
     machines = []

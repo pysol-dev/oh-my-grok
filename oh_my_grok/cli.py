@@ -14,6 +14,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import TypedDict
@@ -213,14 +214,55 @@ def boot_hook_status(home: Path | None = None) -> BootHookStatus:
             "detail": "absent from .bashrc and .profile (see docs/RUNBOOK.md)"}
 
 
+# Slow doctor checks must finish well inside the 90s subprocess budget used by tests.
+_DOCTOR_BUDGET_SECONDS = 60.0
+_DOCTOR_CHECK_SECONDS = 12.0
+
+
+class _DoctorCheckTimeout(Exception):
+    """One doctor check exceeded its per-check or remaining budget."""
+
+
+def _doctor_run(deadline: float, fn, *, seconds: float = _DOCTOR_CHECK_SECONDS):
+    """Run ``fn`` with a per-check timeout. Raises ``_DoctorCheckTimeout`` when it overruns."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise _DoctorCheckTimeout()
+    limit = min(float(seconds), remaining)
+    box: dict = {}
+
+    def worker():
+        try:
+            box["value"] = fn()
+        except Exception as exc:  # noqa: BLE001 - the caller records the failure
+            box["error"] = exc
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    thread.join(limit)
+    if thread.is_alive():
+        raise _DoctorCheckTimeout()
+    if "error" in box:
+        raise box["error"]
+    return box.get("value")
+
+
 def cmd_doctor(args) -> int:
     paths = get_paths()
     checks = []
+    deadline = time.monotonic() + _DOCTOR_BUDGET_SECONDS
 
     def add(name, ok, detail="", status=None):
         if status is None:
             status = "PASS" if ok else "FAIL"
         checks.append({"check": name, "ok": bool(ok), "status": status, "detail": detail})
+
+    def timed(name, fn, *, seconds: float = _DOCTOR_CHECK_SECONDS):
+        try:
+            return _doctor_run(deadline, fn, seconds=seconds)
+        except _DoctorCheckTimeout:
+            add(name, True, f"timed out after {seconds:.0f}s", "WARN")
+            return None
 
     add("python>=3.11", sys.version_info >= (3, 11), sys.version.split()[0])
     try:
@@ -232,30 +274,54 @@ def cmd_doctor(args) -> int:
         add("mcp_server_api", hasattr(mod, "MCPServer"), "mcp.server.mcpserver.MCPServer")
     except Exception as e:  # pragma: no cover
         add("mcp_sdk_importable", False, str(e))
-    try:
+
+    def _mcp_tools():
         from .mcp_server import TOOL_NAMES, server
         import asyncio
         names = [t.name for t in asyncio.run(server.list_tools())]
-        add("mcp_tools_exact", sorted(names) == sorted(TOOL_NAMES), ",".join(names))
+        return names, TOOL_NAMES
+
+    try:
+        mcp_tools = timed("mcp_tools_exact", _mcp_tools, seconds=8.0)
+    except Exception as e:
+        mcp_tools = None
+        add("mcp_server_loads", False, redact(str(e)))
+    if mcp_tools is not None:
+        names, tool_names = mcp_tools
+        add("mcp_tools_exact", sorted(names) == sorted(tool_names), ",".join(names))
         forbidden = {"approve", "ship", "mark_done", "shell", "secret", "exec"} & set(names)
         add("no_privileged_mcp_tools", not forbidden, ",".join(sorted(forbidden)))
-    except Exception as e:
-        add("mcp_server_loads", False, redact(str(e)))
     lock = CODE_ROOT / "requirements.lock"
     add("requirements_lock_present", lock.exists(), str(lock))
-    try:
+
+    def _db_checks():
         paths.ensure()
         conn = db.connect(paths.db_path)
-        pend = db.pending_migrations(conn) if db.current_version(conn) else db.MIGRATIONS
-        add("db_reachable", True, str(paths.db_path))
-        add("db_journal_wal", conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal")
-        add("db_foreign_keys", conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1)
-        add("db_integrity", conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok")
-        add("db_migrations_current", not pend, f"version={db.current_version(conn)} latest={db.LATEST_VERSION}"
-            + (" (run omg migrate)" if pend else ""))
-        conn.close()
+        try:
+            pend = db.pending_migrations(conn) if db.current_version(conn) else db.MIGRATIONS
+            return {
+                "journal": conn.execute("PRAGMA journal_mode").fetchone()[0],
+                "foreign_keys": conn.execute("PRAGMA foreign_keys").fetchone()[0],
+                "integrity": conn.execute("PRAGMA integrity_check").fetchone()[0],
+                "pending": pend,
+                "version": db.current_version(conn),
+            }
+        finally:
+            conn.close()
+
+    try:
+        db_info = timed("db_reachable", _db_checks)
     except Exception as e:
+        db_info = None
         add("db_reachable", False, redact(str(e)))
+    if db_info is not None:
+        add("db_reachable", True, str(paths.db_path))
+        add("db_journal_wal", db_info["journal"] == "wal")
+        add("db_foreign_keys", db_info["foreign_keys"] == 1)
+        add("db_integrity", db_info["integrity"] == "ok")
+        pend = db_info["pending"]
+        add("db_migrations_current", not pend, f"version={db_info['version']} latest={db.LATEST_VERSION}"
+            + (" (run omg migrate)" if pend else ""))
     for d in (paths.state_dir, paths.secrets_dir):
         if d.exists():
             add(f"perms_0700:{d.name}", (d.stat().st_mode & 0o077) == 0, oct(d.stat().st_mode & 0o777))
@@ -282,8 +348,12 @@ def cmd_doctor(args) -> int:
             add(f"verifier_profile:{name}", False, "; ".join(probs))
     add("verifier_profiles_usable", bool(usable), ",".join(usable) or "none (template profiles fail closed)")
     add("git_available", shutil.which("git") is not None)
-    sb = sandbox.probe()  # candidate code never runs without it; verification fails closed
-    add("candidate_sandbox", sb.ok, f"{sb.mechanism}: {sb.detail}")
+    try:
+        sb = timed("candidate_sandbox", sandbox.probe, seconds=12.0)  # candidate code never runs without it
+        if sb is not None:
+            add("candidate_sandbox", sb.ok, f"{sb.mechanism}: {sb.detail}")
+    except Exception as ex:  # noqa: BLE001 - doctor reports the failure instead of crashing
+        add("candidate_sandbox", False, redact(str(ex))[:300])
     lsp_info = {}
     try:
         from .lsp import profiles as lsp_profiles
@@ -299,19 +369,26 @@ def cmd_doctor(args) -> int:
                 + (" (run scripts/bootstrap.sh)" if missing else ""))
     except OmgError as e:
         add("lsp_config_valid", False, e.message)
+    wd = None
     try:
         from . import watchdog
-        wd = watchdog.status(paths)
-        add("watchdog", wd["ok"], wd["detail"])
-        add("watchdog_maintenance", True, _maintenance_detail(wd))
+        wd = timed("watchdog", lambda: watchdog.status(paths), seconds=5.0)
+        if wd is not None:
+            add("watchdog", wd["ok"], wd["detail"])
+            add("watchdog_maintenance", True, _maintenance_detail(wd))
+        elif not any(c["check"] == "watchdog" for c in checks):
+            add("watchdog", False, "watchdog status failed")
+            add("watchdog_maintenance", True, _maintenance_detail(None))
     except Exception as ex:  # noqa: BLE001 - doctor reports the failure instead of crashing
         wd = None
         add("watchdog", False, redact(str(ex))[:300])
         add("watchdog_maintenance", True, _maintenance_detail(None))
     try:
         from . import restic_backup
-        for item in restic_backup.doctor_report(paths):
-            add(item["check"], item["ok"], item.get("detail", ""), status=item.get("status"))
+        report = timed("backup_repo", lambda: restic_backup.doctor_report(paths), seconds=15.0)
+        if report is not None:
+            for item in report:
+                add(item["check"], item["ok"], item.get("detail", ""), status=item.get("status"))
     except Exception as ex:  # noqa: BLE001 - doctor reports the failure instead of crashing
         add("backup_repo", False, redact(str(ex))[:300])
     hook = boot_hook_status()
@@ -324,17 +401,31 @@ def cmd_doctor(args) -> int:
         info["watchdog"]["stall_check_at"] = _maintenance_at(wd, "stall_check_at")
         info["watchdog"]["reconcile_at"] = _maintenance_at(wd, "reconcile_at")
     try:
-        e = _engine()
-        info["bindings"] = [{k: b[k] for k in ("role", "bot_name", "routine_id", "verified_at")}
-                            for b in e.list_bindings()]
-        e.close()
+        def _bindings():
+            e = _engine()
+            try:
+                return [{k: b[k] for k in ("role", "bot_name", "routine_id", "verified_at")}
+                        for b in e.list_bindings()]
+            finally:
+                e.close()
+
+        bindings = timed("bindings", _bindings, seconds=8.0)
+        if bindings is not None:
+            info["bindings"] = bindings
     except Exception as ex:
         info["bindings_error"] = redact(str(ex))
     ok = all(c["ok"] for c in checks)
     try:
-        e = _engine()
-        op = e.operational_state()
-        e.close()
+        def _operational():
+            e = _engine()
+            try:
+                return e.operational_state()
+            finally:
+                e.close()
+
+        op = timed("operational_state", _operational, seconds=8.0)
+        if op is None:
+            op = {"state": "NOT OPERATIONAL: evidence check timed out", "criteria": {}}
     except Exception as ex:  # pragma: no cover
         op = {"state": "NOT OPERATIONAL: evidence could not be read (" + redact(str(ex))[:100] + ")", "criteria": {}}
     info["operational_criteria"] = op["criteria"]

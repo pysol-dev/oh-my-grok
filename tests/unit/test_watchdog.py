@@ -451,6 +451,36 @@ def test_status_reports_alive_until_the_heartbeat_is_stale(omg_home):
         lock.release()
 
 
+def test_doctor_times_out_a_slow_check_as_warn(omg_home, monkeypatch, capsys):
+    """A hung check must not consume the 90s doctor subprocess budget."""
+    from oh_my_grok import cli, sandbox
+
+    migrated = _run(["migrate"])
+    assert migrated.returncode == 0, migrated.stderr
+
+    def _hang():
+        time.sleep(30)
+        return sandbox.Probe(True, "bwrap", "late")
+
+    monkeypatch.setattr(cli.sandbox, "probe", _hang)
+    real_run = cli._doctor_run
+
+    def _short(deadline, fn, *, seconds=cli._DOCTOR_CHECK_SECONDS):
+        return real_run(deadline, fn, seconds=min(float(seconds), 0.3))
+
+    monkeypatch.setattr(cli, "_doctor_run", _short)
+    started = time.time()
+    args = type("Args", (), {"json": True})()
+    rc = cli.cmd_doctor(args)
+    elapsed = time.time() - started
+    assert elapsed < 20, elapsed
+    assert rc in (0, 8)
+    body = json.loads(capsys.readouterr().out)
+    check = next(c for c in body["checks"] if c["check"] == "candidate_sandbox")
+    assert check["status"] == "WARN" and check["ok"] is True
+    assert "timed out" in check["detail"]
+
+
 def test_doctor_reports_off_stale_and_alive(omg_home):
     migrated = _run(["migrate"])
     assert migrated.returncode == 0, migrated.stderr
