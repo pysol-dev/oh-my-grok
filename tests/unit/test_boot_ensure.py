@@ -490,6 +490,40 @@ def test_dangling_venv_symlink_restores_the_aside_directory(tmp_path):
     assert (repo / ".venv" / "keep-me").read_text() == "aside\n"
 
 
+def test_gc_does_not_keep_a_failed_release_as_previous(tmp_path):
+    """After rollback and a successful retry, GC keeps the last healthy copy."""
+    repo = _temp_runtime_repo(tmp_path)
+    marker = repo / ".venv" / "keep-me"
+    marker.write_text("healthy\n")
+    _break_venv_python(repo)
+    rebuilt = subprocess.run(
+        [str(repo / "scripts" / "bootstrap.sh"), "--no-tools"],
+        capture_output=True, text=True, timeout=180, check=False)
+    assert rebuilt.returncode == 0, rebuilt.stderr
+    active = (repo / ".venv").resolve()
+    healthy_previous = repo / ".venvs" / "last-healthy"
+    shutil.copytree(active, healthy_previous, symlinks=True)
+    (healthy_previous / "keep-me").write_text("healthy\n")
+    failed = repo / ".venvs" / "failed-release"
+    failed.mkdir()
+    (failed / "bin").mkdir()
+    broken = failed / "bin" / "python"
+    broken.write_text("#!/usr/bin/env bash\nexit 1\n")
+    broken.chmod(0o755)
+    os.utime(failed, None)
+    again = subprocess.run(
+        [str(repo / "scripts" / "bootstrap.sh"), "--no-tools"],
+        capture_output=True, text=True, timeout=180, check=False)
+    assert again.returncode == 0, again.stderr
+    assert not failed.exists()
+    assert healthy_previous.is_dir()
+    assert (healthy_previous / "keep-me").read_text() == "healthy\n"
+    kept = [path for path in (repo / ".venvs").iterdir() if path.is_dir()]
+    assert (repo / ".venv").resolve() in kept
+    assert healthy_previous in kept
+    assert len(kept) == 2
+
+
 def test_gc_keeps_previous_release_when_the_checkout_path_has_spaces(tmp_path):
     parent = tmp_path / "my repo"
     parent.mkdir()
@@ -501,7 +535,7 @@ def test_gc_keeps_previous_release_when_the_checkout_path_has_spaces(tmp_path):
     assert first.returncode == 0, first.stderr
     active = (repo / ".venv").resolve()
     previous = repo / ".venvs" / "previous-release"
-    previous.mkdir()
+    shutil.copytree(active, previous, symlinks=True)
     (previous / "keep").write_text("previous\n")
     _break_venv_python(repo)
     second = subprocess.run(

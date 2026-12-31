@@ -191,12 +191,21 @@ active_release() {
 }
 
 # Drop releases that nothing points at. Never delete the target of .venv.
+# The rollback copy is the newest remaining release that still passes the
+# runtime health check. A release that failed health is never kept as previous.
 gc_releases() {
-  local active previous="" dir
+  local active previous="" dir cand
   rm -f "$ROOT/.venv.switch"
   active="$(active_release)"
   [ -n "$active" ] || return 0
-  previous="$(
+  while IFS= read -r cand; do
+    [ -n "$cand" ] || continue
+    [ "$cand" = "$active" ] && continue
+    if runtime_tree_ok "$cand"; then
+      previous="$cand"
+      break
+    fi
+  done < <(
     {
       if [ -d "$ROOT/.venvs" ]; then
         find "$ROOT/.venvs" -mindepth 1 -maxdepth 1 -type d ! -path "$active" -printf '%T@ %p\n' 2>/dev/null
@@ -204,8 +213,8 @@ gc_releases() {
       if [ -d "$ROOT/.venv.bootstrap-aside" ]; then
         find "$ROOT/.venv.bootstrap-aside" -maxdepth 0 -printf '%T@ %p\n' 2>/dev/null
       fi
-    } | sort -nr | cut -d' ' -f2- | head -n 1
-  )"
+    } | sort -nr | cut -d' ' -f2-
+  )
   if [ -d "$ROOT/.venvs" ]; then
     for dir in "$ROOT/.venvs"/*; do
       [ -d "$dir" ] || continue
