@@ -619,3 +619,77 @@ def test_delivered_mtime_stamp_is_not_resent_for_the_same_recorded_time(omg_home
         assert transport.bodies[0]["log"] == name
     finally:
         engine.close()
+
+
+def test_plain_text_log_line_timestamp_beats_fresh_mtime(omg_home):
+    transport, engine = _open_guard()
+    try:
+        old = datetime.fromtimestamp(NOW - 30 * 3600, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        _plant("live-plain.log", f"{old} TIMEOUT\n", NOW)
+        watchdog.tick(engine, now=NOW)
+        assert transport.n == 0
+    finally:
+        engine.close()
+
+
+def test_restore_marker_blocks_mtime_only_alert_after_restore(omg_home):
+    transport, engine = _open_guard()
+    try:
+        path = _plant("fixture-plain.log", "TIMEOUT\n", NOW)
+        marker = get_paths().state_dir / "restore.marker"
+        marker.write_text(f"{NOW:.6f}\n")
+        os.utime(path, (NOW, NOW))
+        watchdog.tick(engine, now=NOW)
+        assert transport.n == 0
+    finally:
+        engine.close()
+
+
+def test_newer_nested_created_at_beats_an_old_top_level_record_key(omg_home):
+    transport, engine = _open_guard()
+    try:
+        old = datetime.fromtimestamp(NOW - 30 * 3600, UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        recent = datetime.fromtimestamp(NOW - 60, UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        body = json.loads(_harness_body(created_at=recent))
+        body["recorded_at"] = old
+        name = "live-fixture-nested.json"
+        _plant(name, json.dumps(body), NOW)
+        watchdog.tick(engine, now=NOW)
+        assert transport.n == 1
+        assert transport.bodies[0]["log"] == name
+    finally:
+        engine.close()
+
+
+def test_future_timestamp_is_clamped_and_does_not_stay_in_window(omg_home):
+    transport, engine = _open_guard()
+    try:
+        future = datetime.fromtimestamp(NOW + 3600, UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        name = "live-fixture-future.json"
+        body = _harness_body(created_at=future)
+        _plant(name, body, NOW)
+        clamped = stall_guard._recorded_clock(name, body, now=NOW)
+        assert clamped is not None and abs(clamped.timestamp() - NOW) < 1
+        watchdog.tick(engine, now=NOW)
+        assert transport.n == 1
+    finally:
+        engine.close()
+
+
+def test_large_json_tail_created_at_is_read(omg_home):
+    transport, engine = _open_guard()
+    try:
+        recent = datetime.fromtimestamp(NOW - 60, UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        padding = "x" * (1_048_576 + 100)
+        body = {
+            "blob": padding,
+            "gates": [{"created_at": recent}],
+            "result": "TIMEOUT",
+        }
+        name = "live-fixture-large.json"
+        _plant(name, json.dumps(body), NOW - 86401)
+        watchdog.tick(engine, now=NOW)
+        assert transport.n == 1
+        assert transport.bodies[0]["log"] == name
+    finally:
+        engine.close()

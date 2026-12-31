@@ -8,10 +8,13 @@ code. On a job that is not ``done``, ``failed``, or ``cancelled`` it reports:
   ``stall_guard_stale_seconds`` (default 15 minutes)
 - a live-fixture harness log under ``state/logs`` whose name contains ``live`` or ``fixture``, whose
   last result token is ``TIMEOUT``, and whose recorded time is inside ``stall_guard_log_window_seconds``
-  (default one day). The recorded time is a timestamp carried in the log, then a ``YYYYMMDD-HHMM``
-  timestamp in the filename, read as UTC. ``omg test live --json`` stores the time as ``created_at`` on
-  each gate. If neither can be parsed, the file mtime is the fallback. A time that was parsed and falls
-  outside the window is not an alert. The body does not also have to contain those words. The dedupe
+  (default one day). The recorded time is the latest timestamp carried in the log (JSON fields and
+  ISO timestamps on plain-text lines), then a ``YYYYMMDD-HHMM`` timestamp in the filename, read as UTC.
+  ``omg test live --json`` stores the time as ``created_at`` on each gate. Future timestamps are clamped
+  to now so clock skew cannot keep a log in-window. If no timestamp can be parsed, the file mtime is
+  the fallback only when it is trustworthy: a restore writes ``state/restore.marker``, and a log whose
+  mtime is not newer than that marker is not alerted on mtime alone. A parsed time outside the window
+  is not an alert. The body does not also have to contain those words. The dedupe
   identity stays ``live_fixture_timeout:<name>``. A delivered alert still stamped with the file mtime is
   not sent again when the log's recorded time is at or before that alert.
 
@@ -60,6 +63,15 @@ _OPEN_DISPATCH = ("pending", "sending", "retry_wait")
 _SKIP_LOG_PREFIXES = ("watchdog.log", "hook_serve")
 _STAMP_BYTES = 1_048_576
 _WALK_DEPTH = 8
+_LINE_CLOCK = re.compile(
+    r"(?<![0-9])(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)"
+)
+_JSON_CLOCK = re.compile(
+    r'"(?:' + "|".join(_CLOCK_KEYS) + r')"\s*:\s*"([^"]+)"'
+)
+_JSON_CLOCK_NUM = re.compile(
+    r'"(?:' + "|".join(_CLOCK_KEYS) + r')"\s*:\s*([0-9]{10}(?:\.[0-9]+)?)'
+)
 
 
 def _age_seconds(iso: str | None, now: float) -> float | None:
@@ -356,9 +368,12 @@ def _one_log(path: Path, *, root: Path, now: float, window: float) -> dict | Non
         st = resolved.stat()
     except OSError:
         return None
-    # Content, then the filename. None means neither parsed, so the mtime is the clock.
-    recorded = _recorded_clock(name, _read_prefix(resolved))
+    # Content, then the filename. None means neither parsed, so the mtime is the clock
+    # only when that mtime is trustworthy after a restore.
+    recorded = _recorded_clock(name, _read_clock_text(resolved), now=now)
     if recorded is None:
+        if _mtime_untrusted(resolved, st, root):
+            return None
         if now - st.st_mtime > window:
             return None
         state = f"{name}:{st.st_mtime_ns}"
@@ -384,37 +399,85 @@ def _one_log(path: Path, *, root: Path, now: float, window: float) -> dict | Non
     }
 
 
-def _recorded_clock(name: str, text: str | None) -> datetime | None:
-    """In-content timestamp, else the filename stamp. ``None`` when neither parses.
+def _recorded_clock(name: str, text: str | None, *, now: float) -> datetime | None:
+    """Latest in-content timestamp, else the filename stamp. ``None`` when neither parses.
 
     A parsed value is timezone-aware UTC. Naive text is read as UTC, matching ``db.utcnow``
-    consumers. The caller falls back to mtime only when this returns ``None``; a parsed time
-    outside the window is not an alert.
+    consumers. Future values are clamped to ``now``. The caller falls back to mtime only when
+    this returns ``None``; a parsed time outside the window is not an alert.
     """
+    found: list[datetime] = []
     if text:
         content = _content_clock(text)
         if content is not None:
-            return content
-    return _filename_clock(name)
+            found.append(content)
+        found.extend(_line_clocks(text))
+    if found:
+        return _clamp_clock(max(found), now)
+    filename = _filename_clock(name)
+    if filename is None:
+        return None
+    return _clamp_clock(filename, now)
 
 
 def _content_clock(text: str) -> datetime | None:
+    found: list[datetime] = []
     try:
         payload = json.loads(text)
     except ValueError:
-        return None
-    if isinstance(payload, dict):
-        for key in _RECORD_KEYS:
-            if key not in payload:
-                continue
-            parsed = _parse_clock(payload[key])
-            if parsed is not None:
-                return parsed
-    found: list[datetime] = []
-    _walk_clocks(payload, found, 0)
+        payload = None
+    if payload is not None:
+        _walk_clocks(payload, found, 0)
+    else:
+        found.extend(_scan_clock_tokens(text))
     if not found:
         return None
     return max(found)
+
+
+def _scan_clock_tokens(text: str) -> list[datetime]:
+    found: list[datetime] = []
+    for match in _JSON_CLOCK.finditer(text):
+        parsed = _parse_clock(match.group(1))
+        if parsed is not None:
+            found.append(parsed)
+    for match in _JSON_CLOCK_NUM.finditer(text):
+        parsed = _parse_clock(float(match.group(1)))
+        if parsed is not None:
+            found.append(parsed)
+    return found
+
+
+def _line_clocks(text: str) -> list[datetime]:
+    found: list[datetime] = []
+    for match in _LINE_CLOCK.finditer(text):
+        parsed = _parse_clock(match.group(1).replace(" ", "T", 1))
+        if parsed is not None:
+            found.append(parsed)
+    return found
+
+
+def _clamp_clock(parsed: datetime, now: float) -> datetime:
+    if parsed.timestamp() > now:
+        return datetime.fromtimestamp(now, UTC)
+    return parsed
+
+
+def _mtime_untrusted(path: Path, st: os.stat_result, logs_root: Path) -> bool:
+    """True when mtime alone must not raise an alert.
+
+    After a restore, copied logs receive a fresh mtime. ``state/restore.marker`` records that
+    restore. A log whose mtime is not newer than the marker is treated as restored content.
+    """
+    marker = logs_root.parent / "restore.marker"
+    try:
+        if not marker.is_file():
+            return False
+        raw = marker.read_text(encoding="utf-8").strip()
+        restored = float(raw) if raw else marker.stat().st_mtime
+    except (OSError, ValueError):
+        return False
+    return st.st_mtime <= restored + 1.0
 
 
 def _walk_clocks(node: object, found: list[datetime], depth: int) -> None:
@@ -478,6 +541,23 @@ def _read_prefix(path: Path, limit: int = _STAMP_BYTES) -> str | None:
     try:
         with path.open("rb") as handle:
             blob = handle.read(limit)
+    except OSError:
+        return None
+    return blob.decode("utf-8", "replace")
+
+
+def _read_clock_text(path: Path, limit: int = _STAMP_BYTES) -> str | None:
+    """Read enough of the file to recover timestamps, including a JSON tail past 1 MiB."""
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as handle:
+            if size <= limit * 2:
+                blob = handle.read()
+            else:
+                head = handle.read(limit)
+                handle.seek(max(0, size - limit))
+                tail = handle.read()
+                blob = head + b"\n" + tail
     except OSError:
         return None
     return blob.decode("utf-8", "replace")

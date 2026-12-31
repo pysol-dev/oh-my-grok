@@ -217,6 +217,9 @@ def apply_snapshot(tree: Path, paths: Paths) -> None:
         db.migrate(conn)
     finally:
         conn.close()
+    marker = paths.state_dir / "restore.marker"
+    marker.write_text(f"{time.time():.6f}\n")
+    os.chmod(marker, 0o600)
 
 
 def _preserve_local_database(paths: Paths, target: Path) -> None:

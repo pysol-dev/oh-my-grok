@@ -513,12 +513,16 @@ Stall-guard, every tick, records a finding for each of these:
   is not stale. A harness log whose name contains `fixture` or `live` counts when its last result
   token is `TIMEOUT`, even if the body is only that word.
 - a file directly in `state/logs` whose name contains `live` or `fixture`, whose last result token is `TIMEOUT`,
-  and whose recorded time is inside `stall_guard_log_window_seconds` (default one day). The time is a timestamp
-  in the log (a top-level record time, otherwise the latest `created_at`, `updated_at`, `started_at`, or `ts`;
-  `omg test live --json` stores `created_at` on each gate), then a `YYYYMMDD-HHMM` stamp in the filename, read
-  as UTC. If neither parses, the file mtime is the fallback. A parsed time outside the window is not an alert,
-  including when a restore has made the mtime look new. `watchdog.log` and `hook_serve`
-  logs are skipped. A symlink that leaves `state/logs`, or that names `hooks.json`, is not read
+  and whose recorded time is inside `stall_guard_log_window_seconds` (default one day). The time is the latest
+  timestamp in the log (JSON fields such as `created_at`, `updated_at`, `started_at`, or `ts`, including nested
+  ones, and ISO timestamps on plain-text lines; `omg test live --json` stores `created_at` on each gate), then a
+  `YYYYMMDD-HHMM` stamp in the filename, read as UTC. A timestamp later than now is clamped to now. JSON larger
+  than 1 MiB is scanned from the head and the tail so a trailing `created_at` is still found. If no timestamp
+  parses, the file mtime is the fallback only when it is trustworthy: a successful restore writes
+  `state/restore.marker`, and a log whose mtime is not newer than that marker is not alerted on mtime alone.
+  A parsed time outside the window is not an alert, including when a restore has made the mtime look new.
+  `watchdog.log` and `hook_serve` logs are skipped. A symlink that leaves `state/logs`, or that names
+  `hooks.json`, is not read
 
 Reconcile uses `Engine.reconcile` (the same path as `omg reconcile`). It runs when
 `reconcile_interval_seconds` (default 900) have passed since the last successful pass, not on every 60-second tick.
