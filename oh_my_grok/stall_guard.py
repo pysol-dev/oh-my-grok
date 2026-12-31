@@ -607,7 +607,17 @@ def _clamped_future_covers(previous: dict[str, object] | None, finding: dict[str
         return False
     current_hash = finding.get("content_hash")
     previous_hash = previous.get("content_hash")
-    return isinstance(previous_hash, str) and previous_hash == current_hash
+    if isinstance(previous_hash, str):
+        return previous_hash == current_hash
+    # bbd6258-era rows have no content hash. Cover them only when the clamped
+    # token conditions above hold and the log was not rewritten after delivery.
+    if logs_dir is None:
+        return True
+    try:
+        mtime = (logs_dir / name).stat().st_mtime
+    except OSError:
+        return False
+    return mtime <= float(sent_at) + 1.0
 
 
 def _legacy_log_covers(previous: dict | None, finding: dict) -> bool:

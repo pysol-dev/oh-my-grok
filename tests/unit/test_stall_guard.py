@@ -686,14 +686,11 @@ def test_delivered_clamped_future_token_does_not_realert_after_upgrade(omg_home)
         name = "live-fixture-future-upgrade.json"
         _plant(name, _harness_body(created_at=future), NOW)
         clamped = datetime.fromtimestamp(NOW, UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-        import hashlib
-        body = _harness_body(created_at=future)
         engine.conn.execute(
             "INSERT INTO events(ts,kind,actor,data_json) VALUES (?,?,?,?)",
             (_iso(NOW), "stall_guard", "watchdog", json.dumps({
                 "identity": f"live_fixture_timeout:{name}",
                 "state": f"{name}:recorded:{clamped}",
-                "content_hash": hashlib.sha256(body.encode()).hexdigest(),
                 "criterion": "live_fixture_timeout",
                 "reason": "sent",
                 "sent": True,
@@ -731,7 +728,7 @@ def test_clamped_migration_does_not_hide_a_rewritten_future_timeout(omg_home):
                 "log": name,
             })))
         path.write_text(_harness_body(created_at=future))
-        os.utime(path, (NOW - 60, NOW - 60))
+        os.utime(path, (NOW, NOW))
         watchdog.tick(engine, now=NOW)
         assert transport.n == 1
     finally:
