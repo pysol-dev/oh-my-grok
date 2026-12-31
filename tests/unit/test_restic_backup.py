@@ -1776,6 +1776,31 @@ def _secret_staging(paths: Paths) -> Path:
     return root
 
 
+def test_staging_cleanup_holds_the_operation_lock(omg_home, tmp_path, monkeypatch):
+    """Cleanup must not delete staging unless it holds the operation lock."""
+    import fcntl
+    monkeypatch.delenv("OMG_RESTIC_PASSWORD", raising=False)
+    _policy(None, features={"backup": "on"})
+    paths = get_paths()
+    root = _secret_staging(paths)
+    lock_path = paths.state_dir / "backup" / "operation.lock"
+    assert not lock_path.exists()
+    assert restic_backup.reap_stale_staging(paths) is True
+    assert not root.exists()
+    assert lock_path.exists()
+    root = _secret_staging(paths)
+    fd = os.open(lock_path, os.O_RDWR)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    try:
+        assert restic_backup.reap_stale_staging(paths) is False
+        assert root.is_dir()
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+        import shutil
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def test_stale_private_staging_is_removed_and_a_locked_one_is_kept(omg_home, tmp_path, monkeypatch):
     import fcntl
     monkeypatch.delenv("OMG_RESTIC_PASSWORD", raising=False)

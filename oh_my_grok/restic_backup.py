@@ -260,13 +260,13 @@ def reap_stale_staging(paths: Paths) -> bool:
     directory = paths.state_dir / "backup"
     lock_path = directory / "operation.lock"
     root = staging_root(paths)
-    # Do not create the lock file unless a backup operation is already using it.
-    if not lock_path.exists():
-        if not _private_staging(root):
-            return False
-        shutil.rmtree(root)
-        return True
-    fd = os.open(lock_path, os.O_RDWR)
+    if not lock_path.exists() and not _private_staging(root):
+        return False
+    # Hold the operation lock across the delete. Creating the lock file here is
+    # limited to a real cleanup, so a concurrent first backup cannot lose staging.
+    directory.mkdir(parents=True, exist_ok=True)
+    os.chmod(directory, 0o700)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
