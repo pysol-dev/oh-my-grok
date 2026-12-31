@@ -198,10 +198,10 @@ def test_stop_observes_a_spawned_child_that_is_taking_the_instance_lock(omg_home
     release = threading.Event()
     real_acquire = watchdog.InstanceLock.acquire
 
-    def slow_acquire(self):
+    def slow_acquire(self, *, retry_seconds=0.0):
         entered.set()
         assert release.wait(2)
-        return real_acquire(self)
+        return real_acquire(self, retry_seconds=retry_seconds)
 
     killed = []
     monkeypatch.setattr(watchdog.InstanceLock, "acquire", slow_acquire)
