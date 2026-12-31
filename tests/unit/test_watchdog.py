@@ -497,20 +497,24 @@ def test_doctor_reports_off_stale_and_alive(omg_home):
     down = json.loads(_run(["doctor", "--json"], {"OMG_WATCHDOG_AUTOSTART": "0"}).stdout)
     check = next(c for c in down["checks"] if c["check"] == "watchdog")
     assert check["ok"] is False and check["detail"] == "stale"
-    assert _run(["doctor", "--json"]).returncode == 8
+    stale = _run(["doctor", "--json"], {"OMG_WATCHDOG_AUTOSTART": "0"})
+    assert stale.returncode == 8
+    assert watchdog.status(get_paths())["alive"] is False
 
     paths = get_paths()
     lock = watchdog.InstanceLock(paths)
     assert lock.acquire()
     try:
         watchdog._write_heartbeat(paths, {"unix": time.time(), "mode": "on", "interval_seconds": 60, "steps": {}})
-        up = _run(["doctor", "--json"])
+        up = _run(["doctor", "--json"], {"OMG_WATCHDOG_AUTOSTART": "0"})
         body = json.loads(up.stdout)
         check = next(c for c in body["checks"] if c["check"] == "watchdog")
         assert up.returncode == 0, [c for c in body["checks"] if not c["ok"]]
         assert check["detail"] == "alive" and body["info"]["watchdog"]["alive"] is True
     finally:
         lock.release()
+        _run(["watchdog", "stop"], {"OMG_WATCHDOG_AUTOSTART": "0"})
+    assert watchdog.status(paths)["alive"] is False
 
 
 def test_lock_probe_does_not_block_a_starting_daemon(omg_home):
