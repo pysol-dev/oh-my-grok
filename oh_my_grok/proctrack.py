@@ -15,14 +15,16 @@ from typing import Any
 _lock = threading.Lock()
 _active = False
 _deadline: float | None = None
+_refuse = False
 _children: list[tuple[subprocess.Popen[Any], int]] = []
 
 
 def begin() -> None:
-    global _active, _deadline
+    global _active, _deadline, _refuse
     with _lock:
         _active = True
         _deadline = None
+        _refuse = False
         _children.clear()
 
 
@@ -33,10 +35,19 @@ def set_deadline(deadline: float | None) -> None:
 
 
 def expired() -> bool:
+    if _refuse:
+        return True
     with _lock:
         deadline = _deadline
         active = _active
     return active and deadline is not None and time.monotonic() >= deadline
+
+
+def refuse_spawns() -> None:
+    """Refuse new children. Safe to call from a signal handler: no lock."""
+    global _refuse, _deadline
+    _refuse = True
+    _deadline = 0.0
 
 
 def end() -> None:
@@ -68,11 +79,12 @@ def kill_all() -> None:
 
 
 def kill_recorded() -> None:
-    """Kill tracked groups without taking the tracking lock.
+    """Refuse new spawns, then kill tracked groups without taking the tracking lock.
 
-    A signal handler can run while the main thread holds ``_lock``. This path
-    only reads the current child list and sends SIGKILL to each recorded group.
+    A signal handler can run while the main thread holds ``_lock``. The refuse
+    flag is set first so a worker woken by the kill cannot start another child.
     """
+    refuse_spawns()
     children = list(_children)
     for _proc, pgid in children:
         try:
@@ -106,6 +118,9 @@ def run(argv: list[str], *, timeout: float, env: dict[str, str] | None = None,
         argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
         start_new_session=True, text=text)
     register(proc)
+    if expired():
+        _kill_group(proc, proc.pid)
+        raise subprocess.TimeoutExpired(argv, 0)
     try:
         stdout, stderr = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:

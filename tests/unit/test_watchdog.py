@@ -557,6 +557,60 @@ def test_doctor_does_not_list_locks_after_version_check_deadline(omg_home, tmp_p
     assert "locks" not in text
 
 
+def test_doctor_sigterm_leaves_no_restic_survivor(omg_home, tmp_path):
+    """SIGTERM during restic version must not let the worker spawn a locks call."""
+    migrated = _run(["migrate"])
+    assert migrated.returncode == 0, migrated.stderr
+    pidfile = tmp_path / "restic.pids"
+    hang = tmp_path / "hang-restic"
+    hang.write_text(
+        "#!/usr/bin/env python3\n"
+        "import os, sys, time\n"
+        "open(" + repr(str(pidfile)) + ", 'a').write(str(os.getpid()) + ' ' + ' '.join(sys.argv[1:]) + '\\n')\n"
+        "time.sleep(30)\n"
+    )
+    hang.chmod(0o755)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    policy = Path(os.environ["OMG_CONFIG_DIR"]) / "policy.json"
+    data = json.loads(policy.read_text())
+    data["features"] = {"backup": "on"}
+    data["backup_repo"] = str(repo)
+    policy.write_text(json.dumps(data))
+    env = os.environ.copy()
+    env["OMG_RESTIC_BIN"] = str(hang)
+    env["OMG_RESTIC_PASSWORD"] = "doctor-signal-password"
+    env["OMG_WATCHDOG_AUTOSTART"] = "0"
+    proc = subprocess.Popen([OMG, "doctor", "--json"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        deadline = time.time() + 20
+        while time.time() < deadline and not pidfile.exists():
+            time.sleep(0.05)
+        assert pidfile.exists(), "hanging restic did not start"
+        proc.send_signal(signal.SIGTERM)
+        proc.wait(timeout=10)
+
+        def survivors():
+            found = []
+            for line in pidfile.read_text().splitlines():
+                pid = int(line.split()[0])
+                try:
+                    os.kill(pid, 0)
+                except OSError:
+                    continue
+                found.append(pid)
+            return found
+
+        assert survivors() == []
+        time.sleep(5)
+        assert survivors() == []
+        assert "locks" not in pidfile.read_text()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
 def test_doctor_sigterm_kills_restic_child_and_grandchild(omg_home, tmp_path):
     """SIGTERM to omg doctor must not leave the restic child or its grandchild running."""
     migrated = _run(["migrate"])

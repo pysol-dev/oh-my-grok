@@ -659,6 +659,10 @@ def _stream(argv: list[str], env: dict[str, str], timeout: float) -> CommandResu
                              efbig=False, einval=False, locked=False, timed_out=True)
     proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, start_new_session=True)
     proctrack.register(proc)
+    if proctrack.expired():
+        proctrack.kill_recorded()
+        return CommandResult(returncode=-9, stdout="", stderr="doctor check deadline passed",
+                             efbig=False, einval=False, locked=False, timed_out=True)
     assert proc.stdout is not None and proc.stderr is not None
     os.set_blocking(proc.stdout.fileno(), False)
     os.set_blocking(proc.stderr.fileno(), False)

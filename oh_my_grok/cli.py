@@ -275,6 +275,7 @@ def _doctor_run(deadline: float, fn, *, seconds: float = _DOCTOR_CHECK_SECONDS) 
     thread.join(limit)
     if thread.is_alive():
         from . import proctrack
+        proctrack.refuse_spawns()
         proctrack.kill_all()
         thread.join(1.0)
         proctrack.set_deadline(None)
