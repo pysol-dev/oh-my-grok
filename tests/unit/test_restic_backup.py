@@ -1636,15 +1636,36 @@ def test_check_sweeps_tmp_copies_left_by_a_dead_owner(omg_home, tmp_path, monkey
 
     dead = tmp_path / "dead-owner"
     # PID 2**22 is above pid_max on this host only if pid_max is smaller; use a guaranteed-dead pid.
-    stale = Path("/tmp") / "omg-check-db-999999991-stale"
+    stale = Path("/tmp") / "omg-check-db-999999991-1-stale"
     if stale.exists():
         import shutil
         shutil.rmtree(stale)
     stale.mkdir()
     (stale / "marker").write_text("left by kill\n")
+    reused = Path("/tmp") / f"omg-check-db-{os.getpid()}-1-reused"
+    if reused.exists():
+        import shutil
+        shutil.rmtree(reused)
+    reused.mkdir()
+    huge = Path("/tmp") / ("omg-check-db-" + ("9" * 40) + "-1-huge")
+    if huge.exists():
+        import shutil
+        shutil.rmtree(huge)
+    huge.mkdir()
+    os.utime(huge, (time.time() - 7200, time.time() - 7200))
+    legacy = Path("/tmp") / "omg-check-db-legacy"
+    if legacy.exists():
+        import shutil
+        shutil.rmtree(legacy)
+    legacy.mkdir()
+    os.utime(legacy, (time.time() - 7200, time.time() - 7200))
     recover.sweep_stale_check_temps()
     assert not stale.exists()
-    live = Path("/tmp") / f"omg-check-db-{os.getpid()}-live"
+    assert not reused.exists()
+    assert not huge.exists()
+    assert not legacy.exists()
+    start = recover._pid_starttime(os.getpid())
+    live = Path("/tmp") / f"omg-check-db-{os.getpid()}-{start}-live"
     live.mkdir()
     try:
         recover.sweep_stale_check_temps()
