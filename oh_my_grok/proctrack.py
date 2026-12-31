@@ -14,14 +14,29 @@ from typing import Any
 
 _lock = threading.Lock()
 _active = False
+_deadline: float | None = None
 _children: list[subprocess.Popen[Any]] = []
 
 
 def begin() -> None:
-    global _active
+    global _active, _deadline
     with _lock:
         _active = True
+        _deadline = None
         _children.clear()
+
+
+def set_deadline(deadline: float | None) -> None:
+    global _deadline
+    with _lock:
+        _deadline = deadline
+
+
+def expired() -> bool:
+    with _lock:
+        deadline = _deadline
+        active = _active
+    return active and deadline is not None and time.monotonic() >= deadline
 
 
 def end() -> None:
@@ -69,6 +84,8 @@ def _kill_group(proc: subprocess.Popen[Any]) -> None:
 def run(argv: list[str], *, timeout: float, env: dict[str, str] | None = None,
         text: bool = True) -> subprocess.CompletedProcess[str]:
     """``subprocess.run`` that starts a new session and dies with a doctor timeout."""
+    if expired():
+        raise subprocess.TimeoutExpired(argv, 0)
     proc = subprocess.Popen(
         argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
         start_new_session=True, text=text)

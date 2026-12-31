@@ -453,6 +453,45 @@ def test_status_reports_alive_until_the_heartbeat_is_stale(omg_home):
         lock.release()
 
 
+def test_doctor_does_not_list_locks_after_version_check_deadline(omg_home, tmp_path, monkeypatch):
+    """Once the backup check deadline passes, doctor must not start another restic call."""
+    from oh_my_grok import cli
+
+    migrated = _run(["migrate"])
+    assert migrated.returncode == 0, migrated.stderr
+    calls = tmp_path / "restic.calls"
+    fake = tmp_path / "slow-restic"
+    fake.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys, time\n"
+        "open(%r, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
+        "if 'version' in sys.argv:\n"
+        "    time.sleep(1.5)\n"
+        "    print('restic 0.19.1')\n" % str(calls)
+    )
+    fake.chmod(0o755)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    policy = Path(os.environ["OMG_CONFIG_DIR"]) / "policy.json"
+    data = json.loads(policy.read_text())
+    data["features"] = {"backup": "on"}
+    data["backup_repo"] = str(repo)
+    policy.write_text(json.dumps(data))
+    monkeypatch.setenv("OMG_RESTIC_BIN", str(fake))
+    monkeypatch.setenv("OMG_RESTIC_PASSWORD", "doctor-deadline-password")
+    real_run = cli._doctor_run
+
+    def _short(deadline, fn, *, seconds=cli._DOCTOR_CHECK_SECONDS):
+        return real_run(deadline, fn, seconds=min(float(seconds), 0.3))
+
+    monkeypatch.setattr(cli, "_doctor_run", _short)
+    cli.cmd_doctor(type("Args", (), {"json": True})())
+    time.sleep(2.0)
+    text = calls.read_text() if calls.exists() else ""
+    assert "version" in text
+    assert "locks" not in text
+
+
 def test_doctor_sigterm_kills_restic_child_and_grandchild(omg_home, tmp_path):
     """SIGTERM to omg doctor must not leave the restic child or its grandchild running."""
     migrated = _run(["migrate"])

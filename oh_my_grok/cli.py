@@ -268,6 +268,8 @@ def _doctor_run(deadline: float, fn, *, seconds: float = _DOCTOR_CHECK_SECONDS) 
         except Exception as exc:  # noqa: BLE001 - the caller records the failure
             box["error"] = exc
 
+    from . import proctrack
+    proctrack.set_deadline(time.monotonic() + limit)
     thread = threading.Thread(target=worker, daemon=True)
     thread.start()
     thread.join(limit)
@@ -275,7 +277,9 @@ def _doctor_run(deadline: float, fn, *, seconds: float = _DOCTOR_CHECK_SECONDS) 
         from . import proctrack
         proctrack.kill_all()
         thread.join(1.0)
+        proctrack.set_deadline(None)
         raise _DoctorCheckTimeout()
+    proctrack.set_deadline(None)
     err = box.get("error")
     if isinstance(err, BaseException):
         raise err
