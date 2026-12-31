@@ -974,6 +974,32 @@ def test_bootstrap_rejects_a_bad_explicit_interpreter(tmp_path):
     assert "missing-python" in result.stderr
 
 
+def test_bootstrap_resolves_a_relative_interpreter_without_dirname(tmp_path):
+    """Relative interpreter lookup must not run dirname or basename from PATH."""
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    shutil.copy(ROOT / "scripts" / "bootstrap.sh", repo / "scripts" / "bootstrap.sh")
+    stub = tmp_path / "stub-bin"
+    stub.mkdir()
+    marker = tmp_path / "dirname.called"
+    for name in ("dirname", "basename"):
+        tool = stub / name
+        tool.write_text(f"#!/bin/sh\necho {name} >> {str(marker)!r}\nexit 1\n")
+        tool.chmod(0o755)
+    bindir = tmp_path / "rel-bin"
+    used = tmp_path / "relative-safe.used"
+    _wrapper_python(bindir, used, "python3")
+    env = os.environ.copy()
+    env["PATH"] = str(stub) + os.pathsep + env.get("PATH", "")
+    env["OMG_BOOTSTRAP_PYTHON"] = "rel-bin/python3"
+    result = subprocess.run(
+        [str(repo / "scripts" / "bootstrap.sh"), "--check", "--no-tools"],
+        capture_output=True, text=True, timeout=30, check=False, env=env, cwd=str(tmp_path))
+    assert result.returncode == 8 or result.returncode == 0, result.stderr
+    assert not marker.exists()
+    assert used.is_file()
+
+
 def test_bootstrap_resolves_a_relative_explicit_interpreter(tmp_path):
     repo = tmp_path / "repo"
     (repo / "scripts").mkdir(parents=True)
