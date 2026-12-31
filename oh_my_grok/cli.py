@@ -12,6 +12,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -281,12 +282,26 @@ def _doctor_run(deadline: float, fn, *, seconds: float = _DOCTOR_CHECK_SECONDS) 
     return box.get("value")
 
 
+def _doctor_signal(signum, _frame) -> None:
+    from . import proctrack
+    proctrack.kill_all()
+    signal.signal(signum, signal.SIG_DFL)
+    os.kill(os.getpid(), signum)
+
+
 def cmd_doctor(args) -> int:
     from . import proctrack
     paths = get_paths()
     checks = []
     deadline = time.monotonic() + _DOCTOR_BUDGET_SECONDS
     proctrack.begin()
+    previous_signals = {}
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            previous_signals[sig] = signal.signal(sig, _doctor_signal)
+        except ValueError:
+            previous_signals = {}
+            break
 
     def add(name, ok, detail="", status=None):
         if status is None:
@@ -474,6 +489,11 @@ def cmd_doctor(args) -> int:
         _out(args, data, "\n".join(lines))
         return EXIT_OK if ok else EXIT_DOCTOR
     finally:
+        for sig, handler in previous_signals.items():
+            try:
+                signal.signal(sig, handler)
+            except (ValueError, OSError):
+                pass
         proctrack.end()
 
 

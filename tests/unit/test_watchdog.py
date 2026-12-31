@@ -1,6 +1,7 @@
 """Host watchdog: loop isolation, single instance, stall wakes, redaction, doctor."""
 import json
 import os
+import signal
 import subprocess
 import threading
 import time
@@ -450,6 +451,56 @@ def test_status_reports_alive_until_the_heartbeat_is_stale(omg_home):
         assert stale["alive"] is True and stale["detail"] == "stale" and stale["stale"] is True
     finally:
         lock.release()
+
+
+def test_doctor_sigterm_kills_restic_child_and_grandchild(omg_home, tmp_path):
+    """SIGTERM to omg doctor must not leave the restic child or its grandchild running."""
+    migrated = _run(["migrate"])
+    assert migrated.returncode == 0, migrated.stderr
+    pidfile = tmp_path / "hang.pid"
+    hang = tmp_path / "hang-restic"
+    hang.write_text(
+        "#!/usr/bin/env python3\n"
+        "import os, subprocess, time\n"
+        "child = subprocess.Popen(['sleep', '30'])\n"
+        "open(%r, 'w').write('%%s %%s' %% (os.getpid(), child.pid))\n"
+        "time.sleep(30)\n" % str(pidfile)
+    )
+    hang.chmod(0o755)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    policy = Path(os.environ["OMG_CONFIG_DIR"]) / "policy.json"
+    data = json.loads(policy.read_text())
+    data["features"] = {"backup": "on"}
+    data["backup_repo"] = str(repo)
+    policy.write_text(json.dumps(data))
+    env = os.environ.copy()
+    env["OMG_RESTIC_BIN"] = str(hang)
+    env["OMG_WATCHDOG_AUTOSTART"] = "0"
+    proc = subprocess.Popen([OMG, "doctor", "--json"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        deadline = time.time() + 20
+        while time.time() < deadline and not pidfile.exists():
+            time.sleep(0.05)
+        assert pidfile.exists(), "hanging restic did not start"
+        child, grandchild = (int(part) for part in pidfile.read_text().split())
+        proc.send_signal(signal.SIGTERM)
+        proc.wait(timeout=10)
+        for pid in (child, grandchild):
+            alive = True
+            deadline = time.time() + 3
+            while time.time() < deadline:
+                try:
+                    os.kill(pid, 0)
+                except OSError:
+                    alive = False
+                    break
+                time.sleep(0.05)
+            assert alive is False, pid
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
 
 
 def test_doctor_timeout_kills_a_hanging_child(omg_home, tmp_path, monkeypatch):
