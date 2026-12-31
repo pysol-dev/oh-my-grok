@@ -230,16 +230,54 @@ def _is_watchdog_process(pid: int, paths: Paths | None = None) -> bool:
     return home == paths.root.resolve()
 
 
+def _flock_held(path: Path) -> bool | None:
+    """True when another process holds an flock on ``path``.
+
+    Reads ``/proc/locks`` so the probe does not take the lock. ``None`` when that
+    file cannot be read, and the caller falls back to a brief exclusive probe.
+    """
+    try:
+        info = path.stat()
+    except OSError:
+        return False
+    try:
+        text = Path("/proc/locks").read_text()
+    except OSError:
+        return None
+    major = os.major(info.st_dev)
+    minor = os.minor(info.st_dev)
+    inode = info.st_ino
+    for line in text.splitlines():
+        if "FLOCK" not in line:
+            continue
+        for part in line.split():
+            bits = part.split(":")
+            if len(bits) != 3:
+                continue
+            try:
+                if int(bits[0], 16) == major and int(bits[1], 16) == minor and int(bits[2]) == inode:
+                    return True
+            except ValueError:
+                continue
+    return False
+
+
 def _lock_busy(paths: Paths) -> bool:
     path = _lock_path(paths)
     if str(path) in _HELD:
         return True
-    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    held = _flock_held(path)
+    if held is not None:
+        return held
+    if not path.exists():
+        return False
+    fd = os.open(path, os.O_RDWR)
     try:
-        os.fchmod(fd, 0o600)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         return True
+    except OSError:
+        return False
     else:
         fcntl.flock(fd, fcntl.LOCK_UN)
         return False
@@ -254,22 +292,27 @@ class InstanceLock:
         self.paths = paths
         self._fd: int | None = None
 
-    def acquire(self) -> bool:
+    def acquire(self, *, retry_seconds: float = 0.0) -> bool:
         path = _lock_path(self.paths)
         key = str(path)
         if key in _HELD:
             return False
-        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            os.fchmod(fd, 0o600)
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            os.close(fd)
-            return False
-        _write_pid(self.paths, os.getpid())
-        self._fd = fd
-        _HELD[key] = fd
-        return True
+        deadline = time.monotonic() + max(0.0, float(retry_seconds))
+        while True:
+            fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(fd)
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(0.02)
+                continue
+            _write_pid(self.paths, os.getpid())
+            self._fd = fd
+            _HELD[key] = fd
+            return True
 
     def release(self) -> None:
         path = _lock_path(self.paths)
@@ -703,7 +746,9 @@ def _serve_lock(paths: Paths) -> tuple[InstanceLock | None, dict | None]:
             if stop_intended(paths):
                 return None, {"ok": True, "already_running": False, "stopped": True, "pid": None, "ticks": 0}
         lock = InstanceLock(paths)
-        if not lock.acquire():
+        # Retry briefly: a concurrent status probe must not make a starting daemon
+        # believe another instance already holds the lock.
+        if not lock.acquire(retry_seconds=2.0):
             pid = _read_pid(paths)
             log.warning("watchdog already running pid=%s", pid)
             return None, {"ok": True, "already_running": True, "pid": pid, "ticks": 0}

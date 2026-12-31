@@ -2,6 +2,7 @@
 import json
 import os
 import subprocess
+import threading
 import time
 import uuid
 from datetime import UTC, datetime
@@ -510,6 +511,36 @@ def test_doctor_reports_off_stale_and_alive(omg_home):
         assert check["detail"] == "alive" and body["info"]["watchdog"]["alive"] is True
     finally:
         lock.release()
+
+
+def test_lock_probe_does_not_block_a_starting_daemon(omg_home):
+    """Polling _lock_busy must not steal the instance lock from a daemon acquire."""
+    paths = get_paths()
+    paths.ensure()
+    stop = threading.Event()
+    errors: list[str] = []
+
+    def poll():
+        while not stop.is_set():
+            watchdog._lock_busy(paths)
+
+    pollers = [threading.Thread(target=poll) for _ in range(4)]
+    for thread in pollers:
+        thread.start()
+    try:
+        for _ in range(20):
+            lock = watchdog.InstanceLock(paths)
+            if not lock.acquire(retry_seconds=1.0):
+                errors.append("acquire failed while probes ran")
+                break
+            if not watchdog._lock_busy(paths):
+                errors.append("held lock reported free")
+            lock.release()
+    finally:
+        stop.set()
+        for thread in pollers:
+            thread.join(2)
+    assert errors == []
 
 
 def test_daemon_start_is_idempotent_and_ensure_recovers_a_stale_pidfile(omg_home):
