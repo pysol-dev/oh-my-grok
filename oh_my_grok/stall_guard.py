@@ -611,17 +611,18 @@ def _tail(path: Path) -> str | None:
 
 
 def _previous(engine: Engine, identity: str) -> dict | None:
-    rows = engine._all("SELECT data_json FROM events WHERE kind='stall_guard' ORDER BY id DESC")
-    for row in rows:
-        if not row["data_json"]:
-            continue
-        try:
-            data = json.loads(row["data_json"])
-        except ValueError:
-            continue
-        if isinstance(data, dict) and data.get("identity") == identity:
-            return data
-    return None
+    """Latest stall-guard record for ``identity``. One indexed-by-id lookup, not a full scan."""
+    row = engine._one(
+        "SELECT data_json FROM events WHERE kind='stall_guard' "
+        "AND json_extract(data_json, '$.identity')=? ORDER BY id DESC LIMIT 1",
+        (identity,))
+    if row is None or not row["data_json"]:
+        return None
+    try:
+        data = json.loads(row["data_json"])
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def _covered_by_stall_wake(engine: Engine, finding: dict) -> bool:

@@ -676,6 +676,50 @@ def test_future_timestamp_is_clamped_and_does_not_stay_in_window(omg_home):
         engine.close()
 
 
+def test_previous_reads_only_the_latest_row_for_that_identity(omg_home):
+    """_previous must not load every stall_guard event to find one identity."""
+    _policy({"watchdog": "on"})
+    engine = Engine()
+    try:
+        for index in range(40):
+            engine.conn.execute(
+                "INSERT INTO events(ts,kind,actor,data_json) VALUES (?,?,?,?)",
+                (_iso(NOW), "stall_guard", "watchdog", json.dumps({
+                    "identity": f"other:{index}",
+                    "state": "old",
+                    "delivered": True,
+                })))
+        engine.conn.execute(
+            "INSERT INTO events(ts,kind,actor,data_json) VALUES (?,?,?,?)",
+            (_iso(NOW), "stall_guard", "watchdog", json.dumps({
+                "identity": "awaiting_resume:target",
+                "state": "first",
+                "delivered": False,
+            })))
+        engine.conn.execute(
+            "INSERT INTO events(ts,kind,actor,data_json) VALUES (?,?,?,?)",
+            (_iso(NOW), "stall_guard", "watchdog", json.dumps({
+                "identity": "awaiting_resume:target",
+                "state": "latest",
+                "delivered": True,
+            })))
+        seen = []
+        real_one = engine._one
+
+        def _spy(sql, args=()):
+            seen.append(sql)
+            return real_one(sql, args)
+
+        engine._one = _spy
+        found = stall_guard._previous(engine, "awaiting_resume:target")
+        assert found is not None and found["state"] == "latest" and found["delivered"] is True
+        assert seen and "LIMIT 1" in seen[0]
+        assert "json_extract" in seen[0]
+        assert stall_guard._previous(engine, "missing") is None
+    finally:
+        engine.close()
+
+
 def test_large_json_tail_created_at_is_read(omg_home):
     transport, engine = _open_guard()
     try:
