@@ -513,10 +513,10 @@ def test_doctor_does_not_list_locks_after_version_check_deadline(omg_home, tmp_p
     fake.write_text(
         "#!/usr/bin/env python3\n"
         "import sys, time\n"
-        "open(%r, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
+        f"open({str(calls)!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
         "if 'version' in sys.argv:\n"
         "    time.sleep(1.5)\n"
-        "    print('restic 0.19.1')\n" % str(calls)
+        "    print('restic 0.19.1')\n"
     )
     fake.chmod(0o755)
     repo = tmp_path / "repo"
@@ -551,8 +551,8 @@ def test_doctor_sigterm_kills_restic_child_and_grandchild(omg_home, tmp_path):
         "#!/usr/bin/env python3\n"
         "import os, subprocess, time\n"
         "child = subprocess.Popen(['sleep', '30'])\n"
-        "open(%r, 'w').write('%%s %%s' %% (os.getpid(), child.pid))\n"
-        "time.sleep(30)\n" % str(pidfile)
+        "open(" + repr(str(pidfile)) + ", 'w').write(str(os.getpid()) + ' ' + str(child.pid))\n"
+        "time.sleep(30)\n"
     )
     hang.chmod(0o755)
     repo = tmp_path / "repo"

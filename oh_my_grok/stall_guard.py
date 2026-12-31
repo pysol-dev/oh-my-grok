@@ -573,7 +573,7 @@ def _state_recorded_unix(state: str, name: str) -> float | None:
     return parsed.timestamp()
 
 
-def _clamped_future_covers(previous: dict | None, finding: dict, *, now: float) -> bool:
+def _clamped_future_covers(previous: dict[str, object] | None, finding: dict[str, object], *, now: float) -> bool:
     """A delivered clamped token covers the same log after the raw-time upgrade.
 
     Older builds stored ``<name>:recorded:<tick time>`` for a future timestamp.
