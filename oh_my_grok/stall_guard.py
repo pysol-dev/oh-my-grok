@@ -141,7 +141,8 @@ def act(engine: Engine, findings: list[dict], *, now: float, wake: bool) -> dict
         if previous and previous.get("state") == finding["state"] and previous.get("delivered"):
             counts["deduped"] += 1
             continue
-        if _legacy_log_covers(previous, finding) or _clamped_future_covers(previous, finding, now=now):
+        if _legacy_log_covers(previous, finding) or _clamped_future_covers(
+                previous, finding, now=now, logs_dir=engine.paths.logs_dir):
             attempts = previous.get("attempts") if previous else 0
             if isinstance(attempts, bool) or not isinstance(attempts, int):
                 attempts = 0
@@ -573,12 +574,13 @@ def _state_recorded_unix(state: str, name: str) -> float | None:
     return parsed.timestamp()
 
 
-def _clamped_future_covers(previous: dict[str, object] | None, finding: dict[str, object], *, now: float) -> bool:
+def _clamped_future_covers(previous: dict[str, object] | None, finding: dict[str, object], *,
+                          now: float, logs_dir: Path) -> bool:
     """A delivered clamped token covers the same log after the raw-time upgrade.
 
-    Older builds stored ``<name>:recorded:<tick time>`` for a future timestamp.
-    The current token is the raw future time. Treat that one delivered alert as
-    already sent when the previous token is not itself a future timestamp.
+    Older builds stored the tick time, which matches the delivery ``at``. An
+    ordinary recorded timestamp, or a log rewritten after that delivery, is a
+    new run and is not covered.
     """
     if not previous or not previous.get("delivered"):
         return False
@@ -591,9 +593,20 @@ def _clamped_future_covers(previous: dict[str, object] | None, finding: dict[str
         return False
     recorded = _state_recorded_unix(state, name)
     previous_recorded = _state_recorded_unix(previous_state, name)
+    sent_at = previous.get("at")
     if recorded is None or previous_recorded is None:
         return False
-    return recorded > now and previous_recorded <= now
+    if isinstance(sent_at, bool) or not isinstance(sent_at, (int, float)):
+        return False
+    if recorded <= now or previous_recorded > now:
+        return False
+    if abs(previous_recorded - float(sent_at)) > 2.0:
+        return False
+    try:
+        mtime = (logs_dir / name).stat().st_mtime
+    except OSError:
+        return False
+    return mtime <= float(sent_at) + 1.0
 
 
 def _legacy_log_covers(previous: dict | None, finding: dict) -> bool:
