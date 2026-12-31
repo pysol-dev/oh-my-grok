@@ -697,6 +697,27 @@ def test_future_timestamp_alerts_once_across_ticks(omg_home):
         engine.close()
 
 
+def test_previous_skips_a_malformed_stall_event(omg_home):
+    _policy({"watchdog": "on"})
+    engine = Engine()
+    try:
+        engine.conn.execute(
+            "INSERT INTO events(ts,kind,actor,data_json) VALUES (?,?,?,?)",
+            (_iso(NOW), "stall_guard", "watchdog", "not-json"))
+        engine.conn.execute(
+            "INSERT INTO events(ts,kind,actor,data_json) VALUES (?,?,?,?)",
+            (_iso(NOW), "stall_guard", "watchdog", json.dumps({
+                "identity": "awaiting_resume:ok",
+                "state": "kept",
+                "delivered": True,
+            })))
+        found = stall_guard._previous(engine, "awaiting_resume:ok")
+        assert found is not None and found["state"] == "kept"
+        assert stall_guard._previous(engine, "missing") is None
+    finally:
+        engine.close()
+
+
 def test_previous_reads_only_the_latest_row_for_that_identity(omg_home):
     """_previous must not load every stall_guard event to find one identity."""
     _policy({"watchdog": "on"})

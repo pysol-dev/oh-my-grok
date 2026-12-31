@@ -611,11 +611,30 @@ def _tail(path: Path) -> str | None:
 
 
 def _previous(engine: Engine, identity: str) -> dict | None:
-    """Latest stall-guard record for ``identity``. One indexed-by-id lookup, not a full scan."""
-    row = engine._one(
-        "SELECT data_json FROM events WHERE kind='stall_guard' "
-        "AND json_extract(data_json, '$.identity')=? ORDER BY id DESC LIMIT 1",
-        (identity,))
+    """Latest stall-guard record for ``identity``. One indexed-by-id lookup, not a full scan.
+
+    Malformed ``data_json`` rows are skipped. ``json_extract`` raises on invalid JSON in
+    some SQLite builds, so a failed lookup falls back to a bounded scan that ignores them.
+    """
+    import sqlite3
+    try:
+        row = engine._one(
+            "SELECT data_json FROM events WHERE kind='stall_guard' AND json_valid(data_json) "
+            "AND json_extract(data_json, '$.identity')=? ORDER BY id DESC LIMIT 1",
+            (identity,))
+    except sqlite3.Error:
+        row = None
+        for candidate in engine._all(
+                "SELECT data_json FROM events WHERE kind='stall_guard' ORDER BY id DESC LIMIT 200"):
+            if not candidate["data_json"]:
+                continue
+            try:
+                data = json.loads(candidate["data_json"])
+            except ValueError:
+                continue
+            if isinstance(data, dict) and data.get("identity") == identity:
+                return data
+        return None
     if row is None or not row["data_json"]:
         return None
     try:
