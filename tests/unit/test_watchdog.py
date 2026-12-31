@@ -705,6 +705,21 @@ def test_doctor_reports_off_stale_and_alive(omg_home):
     assert watchdog.status(paths)["alive"] is False
 
 
+def test_session_watchdog_cleanup_ignores_processes_outside_this_session(omg_home, tmp_path):
+    """A watchdog under another home is not this session's leak."""
+    import conftest
+
+    started = watchdog.start()
+    try:
+        assert started.get("ok") and started.get("pid")
+        other_base = tmp_path / "other-session"
+        other_base.mkdir()
+        assert started["pid"] not in conftest._session_watchdog_leaks(set(), other_base)
+        assert started["pid"] in conftest._watchdog_pids(under=omg_home)
+    finally:
+        watchdog.stop()
+
+
 def test_serve_lock_ignores_a_live_pidfile_when_the_lock_is_free(omg_home):
     """A live pidfile is not enough. The instance lock must actually be held."""
     import sys

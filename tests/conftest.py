@@ -98,18 +98,32 @@ def _no_stray_watchdog(tmp_path):
         pytest.fail(f"watchdog processes left behind: {leaked}")
 
 
-@pytest.fixture(scope="session", autouse=True)
-def _session_watchdog_guard():
-    """The suite must not leave checkout or pytest watchdog daemons running."""
-    yield
+def _pid_starttime(pid: int) -> str:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    close = stat.rfind(")")
+    fields = stat[close + 2:].split()
+    return fields[19] if len(fields) > 19 else ""
+
+
+def _session_watchdog_leaks(before: set[tuple[int, str]], base: Path) -> list[int]:
+    """Watchdogs started under this session's temp root after the session began."""
     leaked = []
-    for pid in _watchdog_pids():
-        home = _process_home(pid)
-        if home is None:
-            continue
-        text = home.as_posix()
-        if "pytest-" in text or home == CODE_ROOT.resolve():
+    for pid in _watchdog_pids(under=base):
+        if (pid, _pid_starttime(pid)) not in before:
             leaked.append(pid)
+    return leaked
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _session_watchdog_guard(tmp_path_factory):
+    """Fail and clean up only watchdogs this session started under its own temp root."""
+    base = tmp_path_factory.getbasetemp().resolve()
+    before = {(pid, _pid_starttime(pid)) for pid in _watchdog_pids(under=base)}
+    yield
+    leaked = _session_watchdog_leaks(before, base)
     if leaked:
         _stop_pids(leaked)
         pytest.fail(f"watchdog processes survived the suite: {leaked}")
