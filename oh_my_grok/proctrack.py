@@ -84,9 +84,12 @@ def register(proc: subprocess.Popen[Any]) -> None:
 def kill_all() -> None:
     with _lock:
         children = list(_children)
-        _children.clear()
     for proc, pgid in children:
         _kill_group(proc, pgid)
+    with _lock:
+        for item in children:
+            if item in _children:
+                _children.remove(item)
 
 
 def kill_recorded() -> None:

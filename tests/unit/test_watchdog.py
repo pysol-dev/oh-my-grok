@@ -488,6 +488,41 @@ def test_later_doctor_check_spawns_after_an_earlier_timeout():
         proctrack.end()
 
 
+def test_signal_kill_sees_groups_until_timeout_cleanup_finishes(monkeypatch):
+    """A signal during kill_all must still see the groups being killed."""
+    from oh_my_grok import proctrack
+
+    proc = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    proctrack.begin()
+    proctrack.register(proc)
+    entered = threading.Event()
+    release = threading.Event()
+    real_kill = proctrack._kill_group
+
+    def slow_kill(child, pgid=None):
+        entered.set()
+        release.wait(2)
+        real_kill(child, pgid)
+
+    monkeypatch.setattr(proctrack, "_kill_group", slow_kill)
+    worker = threading.Thread(target=proctrack.kill_all)
+    worker.start()
+    try:
+        assert entered.wait(2)
+        proctrack.kill_recorded()
+        deadline = time.time() + 2
+        while time.time() < deadline and proc.poll() is None:
+            time.sleep(0.05)
+        assert proc.poll() is not None
+    finally:
+        release.set()
+        worker.join(timeout=3)
+        proctrack.end()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=2)
+
+
 def test_abandoned_doctor_worker_keeps_the_deadline_expired():
     """The next check starts clean. The abandoned worker itself stays refused."""
     from oh_my_grok import cli, proctrack
