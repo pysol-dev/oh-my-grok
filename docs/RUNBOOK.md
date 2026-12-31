@@ -49,7 +49,7 @@ scripts/bootstrap.sh          # .venv from requirements.lock, tools/ from toolin
 
 `scripts/bootstrap.sh --check` exits 8 when a piece is missing. Placeholders in shipped config are `${OMG_CODE_ROOT}`, `${OMG_PYTHON}`, `${OMG_TOOLS}`, `${OMG_NODE}` and `${OMG_SITE}`. The legacy `${OMO_*}` spellings expand to the same values. Nothing in code or config hardcodes `/workspace/omo` or `/workspace/omg`. `OMG_PYTHON` wins over `OMO_PYTHON` when both are set.
 
-Host-side needs this script cannot do: the `bubblewrap` package, unprivileged user namespaces (otherwise the sandbox fails closed), registering the MCP command in Grok Bot, binding roles, webhook secrets via `omg hook set` or `hook serve` (never paste keys into chat), and pasting routine instructions. See `docs/MIGRATION.md` for the cutover order. Do not delete Bots or routines as part of install.
+Host-side needs this script cannot do: the `bubblewrap` package, unprivileged user namespaces (otherwise the sandbox fails closed), registering the MCP command in Grok Bot, binding roles, webhook secrets via `omg hook set` or `hook serve` (never paste keys into chat), pasting routine instructions, and installing the boot hook in §13b. See `docs/MIGRATION.md` for the cutover order. Do not delete Bots or routines as part of install.
 
 ## 2. Register the MCP server in Grok Bot (command server; user/parent step)
 Register a custom **command** (stdio) MCP server named `omg` (the live connector is still `user-omo` until you re-register it; this runbook does not do that):
@@ -453,12 +453,42 @@ cd /workspace/omg
 dead is replaced. Logs are `state/logs/watchdog.log` (rotated, mode 0600). The heartbeat is
 `state/watchdog/heartbeat.json`.
 
-A box reset kills the daemon along with every other process. Nothing in this repo is cron or systemd, so nothing
-restarts it until some `omg` command runs or the MCP stdio server starts. Grok Bot starts that server when it loads
-the connector. That startup is enough to call `ensure_on_invoke`, and it will bring the watchdog back when the flag
-is `shadow` or `on`, autostart is not opted out, and `state/watchdog/stop` is absent. If the connector stays down
-until a person opens a chat, the watchdog stays down for that same stretch. A previous `watchdog stop` leaves the
-marker on disk across the reset, so an intentional stop stays stopped until `start`, `ensure`, or a foreground `run`.
+A box reset kills the daemon along with every other process. A reset restores `/home/box` and `/workspace/omg`
+files and state, and it does not restore `/workspace/omg/.venv` or running processes. PID 1 is tini: there is no
+systemd and no cron. The host does source `/home/box/.bashrc` and `/home/box/.profile` shortly after boot, so
+the boot hook in §13b is what brings the venv and the watchdog back. Without that hook, nothing restarts the
+daemon until some `omg` command runs or the MCP stdio server starts, and those commands fail while `.venv` is
+gone. Grok Bot starts that server when it loads the connector. That startup is enough to call `ensure_on_invoke`,
+and it will bring the watchdog back when the flag is `shadow` or `on`, autostart is not opted out, and
+`state/watchdog/stop` is absent. If the connector stays down until a person opens a chat, the watchdog stays
+down for that same stretch. A previous `watchdog stop` leaves the marker on disk across the reset, so an
+intentional stop stays stopped until `start`, `ensure`, or a foreground `run`. The boot hook uses
+`ensure_on_invoke` and leaves that marker in place. `omg watchdog ensure` is the operator backstop and clears
+the marker.
+
+### 13b. Boot hook (after a host reset)
+
+Install this one line in both `/home/box/.bashrc` and `/home/box/.profile`. This repo does not edit those files.
+Substitute the checkout path when it is not `/workspace/omg` (the live tree is still `/workspace/omo` until cutover):
+
+```bash
+[ -x /workspace/omg/scripts/boot-ensure.sh ] && /workspace/omg/scripts/boot-ensure.sh >/dev/null 2>&1
+```
+
+`scripts/boot-ensure.sh` is bash. Execute it, as the documented line does. Do not source it from `sh` or `dash`.
+It returns immediately, prints nothing, and is safe to call from every shell. A non-blocking
+flock lets one worker run; later calls exit 0. The worker runs `scripts/bootstrap.sh` only when
+`.venv/bin/python` is missing or cannot import the runtime, then calls `ensure_on_invoke` so the watchdog starts
+in its configured policy mode. `OMG_WATCHDOG_AUTOSTART=0` (legacy `OMO_WATCHDOG_AUTOSTART`) skips that start.
+A manual stop marker is honored, and a second watchdog is not forked. Logs go to `state/logs/boot-ensure.log`
+under `OMG_HOME` (or the checkout when that variable is unset), with timestamps, bounded size, and secrets
+redacted. Concurrent `scripts/bootstrap.sh` runs serialize on `.bootstrap.lock`.
+
+`omg doctor` has a `boot_hook` row. It reads `.bashrc` and `.profile` and does not write them. The row is `PASS`
+when either file has an uncommented command that invokes `scripts/boot-ensure.sh`, and `WARN` when neither does.
+Accepted forms include the documented hook line, `bash` or `sh`, `.` or `source`, an environment prefix, a
+subshell, and `nice`. A comment or an `echo` that only mentions the script does not count. A warning does not
+fail doctor.
 
 `omg doctor` has a `watchdog_maintenance` row with the last stall-check time and the last successful reconcile time
 (`never` until the first one). The row does not by itself fail doctor. The existing `watchdog` row still fails when

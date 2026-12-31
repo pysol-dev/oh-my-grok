@@ -9,11 +9,14 @@ import argparse
 import getpass
 import json
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import TypedDict
 
 from . import __version__, db, sandbox
 from .config import TEMPLATE_MARKERS, load_policy, load_verifier_profiles
@@ -26,6 +29,13 @@ from .states import ROLES
 from . import verifier
 
 EXIT_OK, EXIT_INTERNAL, EXIT_ABORTED, EXIT_DOCTOR, EXIT_TEST = 0, 1, 7, 8, 9
+
+
+class BootHookStatus(TypedDict):
+    check: str
+    ok: bool
+    status: str
+    detail: str
 
 
 def _maintenance_at(wd: dict | None, key: str) -> str:
@@ -95,6 +105,114 @@ def cmd_mcp_command(args) -> int:
 
 
 # ---------------------------------------------------------------- doctor / migrate
+_BOOT_HOOK_SCRIPT = "scripts/boot-ensure.sh"
+_BOOT_HOOK_PREFIXES = frozenset({"bash", "sh", "source", ".", "exec", "command", "builtin", "nohup", "env"})
+_BOOT_HOOK_BREAKS = frozenset({";", "&&", "||", "|", "&", "then", "do", "else", "elif"})
+_BOOT_HOOK_SKIP = frozenset({"if", "while", "until", "!", "{", "}"})
+
+
+def _shell_code(line: str) -> str:
+    """Return the uncommented portion of one shell line. A comment-only line becomes empty."""
+    stripped = line.lstrip()
+    if not stripped or stripped.startswith("#"):
+        return ""
+    out: list[str] = []
+    quote = ""
+    escaped = False
+    for ch in line:
+        if quote:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\" and quote == '"':
+                escaped = True
+            elif ch == quote:
+                quote = ""
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            out.append(ch)
+            continue
+        if ch == "#":
+            break
+        out.append(ch)
+    return "".join(out)
+
+
+def _shell_tokens(code: str) -> list[str]:
+    lexer = shlex.shlex(code, posix=True, punctuation_chars="();&|")
+    lexer.whitespace_split = True
+    try:
+        return list(lexer)
+    except ValueError:
+        return []
+
+
+def _is_boot_script(word: str) -> bool:
+    return word == _BOOT_HOOK_SCRIPT or word.endswith("/" + _BOOT_HOOK_SCRIPT)
+
+
+def _segment_invokes_boot_ensure(words: list[str]) -> bool:
+    index = 0
+    while index < len(words):
+        word = words[index]
+        if word in {"(", ")"} or word in _BOOT_HOOK_SKIP:
+            index += 1
+            continue
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", word):
+            index += 1
+            continue
+        if word == "nice":
+            index += 1
+            if index < len(words) and words[index] == "-n":
+                index += 2
+            elif index < len(words) and words[index].startswith("-"):
+                index += 1
+            continue
+        if word in _BOOT_HOOK_PREFIXES or word.rsplit("/", 1)[-1] in {"bash", "sh", "env"}:
+            index += 1
+            continue
+        return _is_boot_script(word)
+    return False
+
+
+def _line_invokes_boot_ensure(line: str) -> bool:
+    tokens = _shell_tokens(_shell_code(line))
+    segment: list[str] = []
+    for token in tokens + [";"]:
+        if token in {";", "&&", "||", "|", "&"} or (token in _BOOT_HOOK_BREAKS and not segment):
+            if _segment_invokes_boot_ensure(segment):
+                return True
+            segment = []
+            continue
+        segment.append(token)
+    return False
+
+
+def boot_hook_status(home: Path | None = None) -> BootHookStatus:
+    """Read-only report of whether the boot-ensure hook is present in .bashrc or .profile.
+
+    Does not edit those files. A missing hook is a warning: doctor still succeeds, because
+    installing the line is an operator step on the host. A comment that only mentions the
+    script does not count.
+    """
+    root = Path(home) if home is not None else Path(os.environ.get("HOME") or Path.home())
+    present: list[str] = []
+    for name in (".bashrc", ".profile"):
+        path = root / name
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if any(_line_invokes_boot_ensure(line) for line in text.splitlines()):
+            present.append(name)
+    if present:
+        return {"check": "boot_hook", "ok": True, "status": "PASS",
+                "detail": "present in " + ",".join(present)}
+    return {"check": "boot_hook", "ok": True, "status": "WARN",
+            "detail": "absent from .bashrc and .profile (see docs/RUNBOOK.md)"}
+
+
 def cmd_doctor(args) -> int:
     paths = get_paths()
     checks = []
@@ -196,6 +314,8 @@ def cmd_doctor(args) -> int:
             add(item["check"], item["ok"], item.get("detail", ""), status=item.get("status"))
     except Exception as ex:  # noqa: BLE001 - doctor reports the failure instead of crashing
         add("backup_repo", False, redact(str(ex))[:300])
+    hook = boot_hook_status()
+    add(hook["check"], hook["ok"], hook["detail"], status=hook["status"])
     # informational (do not fail doctor): live wiring is the operator's job
     info = {"hooks_configured": hook_status(paths), "lsp_tools": lsp_info,
             "features_default": load_policy(paths.config_dir)["features"]}

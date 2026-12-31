@@ -9,7 +9,12 @@ secrets/
 logs/
 *.log
 # environments / caches
+.venv
 .venv/
+.venvs/
+.venv.bootstrap-aside/
+.venv.switch
+.bootstrap.lock
 __pycache__/
 *.pyc
 .pytest_cache/
