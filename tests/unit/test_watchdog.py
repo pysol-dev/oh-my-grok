@@ -983,7 +983,9 @@ def test_doctor_reports_off_stale_and_alive(omg_home):
 
 def test_session_watchdog_cleanup_ignores_processes_outside_this_session(omg_home, tmp_path):
     """A watchdog under another home is not this session's leak."""
-    import conftest
+    import sys
+
+    conftest = sys.modules["conftest"]
 
     started = watchdog.start()
     try:
