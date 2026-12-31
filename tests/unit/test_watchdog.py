@@ -453,6 +453,22 @@ def test_status_reports_alive_until_the_heartbeat_is_stale(omg_home):
         lock.release()
 
 
+def test_doctor_resets_proctrack_when_a_later_check_raises(omg_home, monkeypatch):
+    from oh_my_grok import cli, proctrack
+
+    def boom():
+        raise RuntimeError("boot hook failed")
+
+    monkeypatch.setattr(cli, "boot_hook_status", boom)
+    try:
+        cli.cmd_doctor(type("Args", (), {"json": True})())
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("doctor should have raised")
+    assert proctrack.active() is False
+
+
 def test_proctrack_kills_group_after_direct_child_exits(tmp_path):
     """A grandchild must die even when the registered child has already exited."""
     from oh_my_grok import proctrack

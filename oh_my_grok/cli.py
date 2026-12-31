@@ -307,189 +307,189 @@ def cmd_doctor(args) -> int:
             previous_signals = {}
             break
 
-    def add(name, ok, detail="", status=None):
-        if status is None:
-            status = "PASS" if ok else "FAIL"
-        checks.append({"check": name, "ok": bool(ok), "status": status, "detail": detail})
-
-    def timed(name, fn, *, seconds: float = _DOCTOR_CHECK_SECONDS):
-        try:
-            return _doctor_run(deadline, fn, seconds=seconds)
-        except _DoctorCheckTimeout:
-            add(name, True, f"timed out after {seconds:.0f}s", "WARN")
-            return None
-
-    add("python>=3.11", sys.version_info >= (3, 11), sys.version.split()[0])
     try:
-        import importlib
-        from importlib.metadata import version
-        importlib.import_module("mcp")
-        add("mcp_sdk_importable", True, f"mcp=={version('mcp')}")
-        mod = importlib.import_module("mcp.server.mcpserver")
-        add("mcp_server_api", hasattr(mod, "MCPServer"), "mcp.server.mcpserver.MCPServer")
-    except Exception as e:  # pragma: no cover
-        add("mcp_sdk_importable", False, str(e))
+        def add(name, ok, detail="", status=None):
+            if status is None:
+                status = "PASS" if ok else "FAIL"
+            checks.append({"check": name, "ok": bool(ok), "status": status, "detail": detail})
 
-    def _mcp_tools():
-        from .mcp_server import TOOL_NAMES, server
-        import asyncio
-        names = [t.name for t in asyncio.run(server.list_tools())]
-        return names, TOOL_NAMES
+        def timed(name, fn, *, seconds: float = _DOCTOR_CHECK_SECONDS):
+            try:
+                return _doctor_run(deadline, fn, seconds=seconds)
+            except _DoctorCheckTimeout:
+                add(name, True, f"timed out after {seconds:.0f}s", "WARN")
+                return None
 
-    try:
-        mcp_tools = timed("mcp_tools_exact", _mcp_tools, seconds=8.0)
-    except Exception as e:
-        mcp_tools = None
-        add("mcp_server_loads", False, redact(str(e)))
-    if mcp_tools is not None:
-        names, tool_names = mcp_tools
-        add("mcp_tools_exact", sorted(names) == sorted(tool_names), ",".join(names))
-        forbidden = {"approve", "ship", "mark_done", "shell", "secret", "exec"} & set(names)
-        add("no_privileged_mcp_tools", not forbidden, ",".join(sorted(forbidden)))
-    lock = CODE_ROOT / "requirements.lock"
-    add("requirements_lock_present", lock.exists(), str(lock))
-
-    def _db_checks():
-        paths.ensure()
-        conn = db.connect(paths.db_path)
+        add("python>=3.11", sys.version_info >= (3, 11), sys.version.split()[0])
         try:
-            pend = db.pending_migrations(conn) if db.current_version(conn) else db.MIGRATIONS
-            return {
-                "journal": conn.execute("PRAGMA journal_mode").fetchone()[0],
-                "foreign_keys": conn.execute("PRAGMA foreign_keys").fetchone()[0],
-                "integrity": conn.execute("PRAGMA integrity_check").fetchone()[0],
-                "pending": pend,
-                "version": db.current_version(conn),
-            }
-        finally:
-            conn.close()
+            import importlib
+            from importlib.metadata import version
+            importlib.import_module("mcp")
+            add("mcp_sdk_importable", True, f"mcp=={version('mcp')}")
+            mod = importlib.import_module("mcp.server.mcpserver")
+            add("mcp_server_api", hasattr(mod, "MCPServer"), "mcp.server.mcpserver.MCPServer")
+        except Exception as e:  # pragma: no cover
+            add("mcp_sdk_importable", False, str(e))
 
-    try:
-        db_info = timed("db_reachable", _db_checks)
-    except Exception as e:
-        db_info = None
-        add("db_reachable", False, redact(str(e)))
-    if db_info is not None:
-        add("db_reachable", True, str(paths.db_path))
-        add("db_journal_wal", db_info["journal"] == "wal")
-        add("db_foreign_keys", db_info["foreign_keys"] == 1)
-        add("db_integrity", db_info["integrity"] == "ok")
-        pend = db_info["pending"]
-        add("db_migrations_current", not pend, f"version={db_info['version']} latest={db.LATEST_VERSION}"
-            + (" (run omg migrate)" if pend else ""))
-    for d in (paths.state_dir, paths.secrets_dir):
-        if d.exists():
-            add(f"perms_0700:{d.name}", (d.stat().st_mode & 0o077) == 0, oct(d.stat().st_mode & 0o777))
-    if paths.db_path.exists():
-        add("perms_db_0600", (paths.db_path.stat().st_mode & 0o077) == 0)
-    if paths.hooks_path.exists() or paths.hooks_path.is_symlink():
+        def _mcp_tools():
+            from .mcp_server import TOOL_NAMES, server
+            import asyncio
+            names = [t.name for t in asyncio.run(server.list_tools())]
+            return names, TOOL_NAMES
+
         try:
-            _check_perms(paths)
-            add("hooks_file_0600", True)
+            mcp_tools = timed("mcp_tools_exact", _mcp_tools, seconds=8.0)
+        except Exception as e:
+            mcp_tools = None
+            add("mcp_server_loads", False, redact(str(e)))
+        if mcp_tools is not None:
+            names, tool_names = mcp_tools
+            add("mcp_tools_exact", sorted(names) == sorted(tool_names), ",".join(names))
+            forbidden = {"approve", "ship", "mark_done", "shell", "secret", "exec"} & set(names)
+            add("no_privileged_mcp_tools", not forbidden, ",".join(sorted(forbidden)))
+        lock = CODE_ROOT / "requirements.lock"
+        add("requirements_lock_present", lock.exists(), str(lock))
+
+        def _db_checks():
+            paths.ensure()
+            conn = db.connect(paths.db_path)
+            try:
+                pend = db.pending_migrations(conn) if db.current_version(conn) else db.MIGRATIONS
+                return {
+                    "journal": conn.execute("PRAGMA journal_mode").fetchone()[0],
+                    "foreign_keys": conn.execute("PRAGMA foreign_keys").fetchone()[0],
+                    "integrity": conn.execute("PRAGMA integrity_check").fetchone()[0],
+                    "pending": pend,
+                    "version": db.current_version(conn),
+                }
+            finally:
+                conn.close()
+
+        try:
+            db_info = timed("db_reachable", _db_checks)
+        except Exception as e:
+            db_info = None
+            add("db_reachable", False, redact(str(e)))
+        if db_info is not None:
+            add("db_reachable", True, str(paths.db_path))
+            add("db_journal_wal", db_info["journal"] == "wal")
+            add("db_foreign_keys", db_info["foreign_keys"] == 1)
+            add("db_integrity", db_info["integrity"] == "ok")
+            pend = db_info["pending"]
+            add("db_migrations_current", not pend, f"version={db_info['version']} latest={db.LATEST_VERSION}"
+                + (" (run omg migrate)" if pend else ""))
+        for d in (paths.state_dir, paths.secrets_dir):
+            if d.exists():
+                add(f"perms_0700:{d.name}", (d.stat().st_mode & 0o077) == 0, oct(d.stat().st_mode & 0o777))
+        if paths.db_path.exists():
+            add("perms_db_0600", (paths.db_path.stat().st_mode & 0o077) == 0)
+        if paths.hooks_path.exists() or paths.hooks_path.is_symlink():
+            try:
+                _check_perms(paths)
+                add("hooks_file_0600", True)
+            except OmgError as e:
+                add("hooks_file_0600", False, e.message)
+        policy = None
+        try:
+            policy = load_policy(paths.config_dir)
+            add("policy_valid", True)
         except OmgError as e:
-            add("hooks_file_0600", False, e.message)
-    policy = None
-    try:
-        policy = load_policy(paths.config_dir)
-        add("policy_valid", True)
-    except OmgError as e:
-        add("policy_valid", False, e.message)
-    profs = load_verifier_profiles(paths.config_dir)
-    usable = []
-    for name, prof in profs.items():
-        probs = verifier.preflight(name, prof)
-        if not probs:
-            usable.append(name)
-        elif not any(marker in json.dumps(prof) for marker in TEMPLATE_MARKERS):
-            add(f"verifier_profile:{name}", False, "; ".join(probs))
-    add("verifier_profiles_usable", bool(usable), ",".join(usable) or "none (template profiles fail closed)")
-    add("git_available", shutil.which("git") is not None)
-    try:
-        sb = timed("candidate_sandbox", sandbox.probe, seconds=12.0)  # candidate code never runs without it
-        if sb is not None:
-            add("candidate_sandbox", sb.ok, f"{sb.mechanism}: {sb.detail}")
-    except Exception as ex:  # noqa: BLE001 - doctor reports the failure instead of crashing
-        add("candidate_sandbox", False, redact(str(ex))[:300])
-    lsp_info = {}
-    try:
-        from .lsp import profiles as lsp_profiles
-        from .lsp import runner as lsp_runner
-        cfg = lsp_profiles.load(paths.config_dir)
-        lsp_info = lsp_runner.tool_status(cfg)
-        needed = bool(policy) and policy["features"].get("lsp", "off") != "off"
-        add("lsp_config_valid", True, ",".join(sorted(lsp_info)))
-        missing = {n: v["missing"] for n, v in lsp_info.items() if not v["present"]}
-        if needed:
-            add("lsp_tools_present", not missing, "; ".join(f"{n}: {m}" for n, m in missing.items())
-                + (" (run scripts/bootstrap.sh)" if missing else ""))
-    except OmgError as e:
-        add("lsp_config_valid", False, e.message)
-    wd = None
-    try:
-        from . import watchdog
-        wd = timed("watchdog", lambda: watchdog.status(paths), seconds=5.0)
-        if wd is not None:
-            add("watchdog", wd["ok"], wd["detail"])
-            add("watchdog_maintenance", True, _maintenance_detail(wd))
-        elif not any(c["check"] == "watchdog" for c in checks):
-            add("watchdog", False, "watchdog status failed")
-            add("watchdog_maintenance", True, _maintenance_detail(None))
-    except Exception as ex:  # noqa: BLE001 - doctor reports the failure instead of crashing
+            add("policy_valid", False, e.message)
+        profs = load_verifier_profiles(paths.config_dir)
+        usable = []
+        for name, prof in profs.items():
+            probs = verifier.preflight(name, prof)
+            if not probs:
+                usable.append(name)
+            elif not any(marker in json.dumps(prof) for marker in TEMPLATE_MARKERS):
+                add(f"verifier_profile:{name}", False, "; ".join(probs))
+        add("verifier_profiles_usable", bool(usable), ",".join(usable) or "none (template profiles fail closed)")
+        add("git_available", shutil.which("git") is not None)
+        try:
+            sb = timed("candidate_sandbox", sandbox.probe, seconds=12.0)  # candidate code never runs without it
+            if sb is not None:
+                add("candidate_sandbox", sb.ok, f"{sb.mechanism}: {sb.detail}")
+        except Exception as ex:  # noqa: BLE001 - doctor reports the failure instead of crashing
+            add("candidate_sandbox", False, redact(str(ex))[:300])
+        lsp_info = {}
+        try:
+            from .lsp import profiles as lsp_profiles
+            from .lsp import runner as lsp_runner
+            cfg = lsp_profiles.load(paths.config_dir)
+            lsp_info = lsp_runner.tool_status(cfg)
+            needed = bool(policy) and policy["features"].get("lsp", "off") != "off"
+            add("lsp_config_valid", True, ",".join(sorted(lsp_info)))
+            missing = {n: v["missing"] for n, v in lsp_info.items() if not v["present"]}
+            if needed:
+                add("lsp_tools_present", not missing, "; ".join(f"{n}: {m}" for n, m in missing.items())
+                    + (" (run scripts/bootstrap.sh)" if missing else ""))
+        except OmgError as e:
+            add("lsp_config_valid", False, e.message)
         wd = None
-        add("watchdog", False, redact(str(ex))[:300])
-        add("watchdog_maintenance", True, _maintenance_detail(None))
-    try:
-        from . import restic_backup
-        report = timed("backup_repo", lambda: restic_backup.doctor_report(paths), seconds=15.0)
-        if report is not None:
-            for item in report:
-                add(item["check"], item["ok"], item.get("detail", ""), status=item.get("status"))
-    except Exception as ex:  # noqa: BLE001 - doctor reports the failure instead of crashing
-        add("backup_repo", False, redact(str(ex))[:300])
-    hook = boot_hook_status()
-    add(hook["check"], hook["ok"], hook["detail"], status=hook["status"])
-    # informational (do not fail doctor): live wiring is the operator's job
-    info = {"hooks_configured": hook_status(paths), "lsp_tools": lsp_info,
-            "features_default": (policy or {}).get("features", {})}
-    if wd is not None:
-        info["watchdog"] = {k: wd[k] for k in ("alive", "pid", "mode", "stale", "heartbeat_age_seconds", "detail")}
-        info["watchdog"]["stall_check_at"] = _maintenance_at(wd, "stall_check_at")
-        info["watchdog"]["reconcile_at"] = _maintenance_at(wd, "reconcile_at")
-    try:
-        def _bindings():
-            e = _engine()
-            try:
-                return [{k: b[k] for k in ("role", "bot_name", "routine_id", "verified_at")}
-                        for b in e.list_bindings()]
-            finally:
-                e.close()
+        try:
+            from . import watchdog
+            wd = timed("watchdog", lambda: watchdog.status(paths), seconds=5.0)
+            if wd is not None:
+                add("watchdog", wd["ok"], wd["detail"])
+                add("watchdog_maintenance", True, _maintenance_detail(wd))
+            elif not any(c["check"] == "watchdog" for c in checks):
+                add("watchdog", False, "watchdog status failed")
+                add("watchdog_maintenance", True, _maintenance_detail(None))
+        except Exception as ex:  # noqa: BLE001 - doctor reports the failure instead of crashing
+            wd = None
+            add("watchdog", False, redact(str(ex))[:300])
+            add("watchdog_maintenance", True, _maintenance_detail(None))
+        try:
+            from . import restic_backup
+            report = timed("backup_repo", lambda: restic_backup.doctor_report(paths), seconds=15.0)
+            if report is not None:
+                for item in report:
+                    add(item["check"], item["ok"], item.get("detail", ""), status=item.get("status"))
+        except Exception as ex:  # noqa: BLE001 - doctor reports the failure instead of crashing
+            add("backup_repo", False, redact(str(ex))[:300])
+        hook = boot_hook_status()
+        add(hook["check"], hook["ok"], hook["detail"], status=hook["status"])
+        # informational (do not fail doctor): live wiring is the operator's job
+        info = {"hooks_configured": hook_status(paths), "lsp_tools": lsp_info,
+                "features_default": (policy or {}).get("features", {})}
+        if wd is not None:
+            info["watchdog"] = {k: wd[k] for k in ("alive", "pid", "mode", "stale", "heartbeat_age_seconds", "detail")}
+            info["watchdog"]["stall_check_at"] = _maintenance_at(wd, "stall_check_at")
+            info["watchdog"]["reconcile_at"] = _maintenance_at(wd, "reconcile_at")
+        try:
+            def _bindings():
+                e = _engine()
+                try:
+                    return [{k: b[k] for k in ("role", "bot_name", "routine_id", "verified_at")}
+                            for b in e.list_bindings()]
+                finally:
+                    e.close()
 
-        bindings = timed("bindings", _bindings, seconds=8.0)
-        if bindings is not None:
-            info["bindings"] = bindings
-    except Exception as ex:
-        info["bindings_error"] = redact(str(ex))
-    ok = all(c["ok"] for c in checks)
-    try:
-        def _operational():
-            e = _engine()
-            try:
-                return e.operational_state()
-            finally:
-                e.close()
+            bindings = timed("bindings", _bindings, seconds=8.0)
+            if bindings is not None:
+                info["bindings"] = bindings
+        except Exception as ex:
+            info["bindings_error"] = redact(str(ex))
+        ok = all(c["ok"] for c in checks)
+        try:
+            def _operational():
+                e = _engine()
+                try:
+                    return e.operational_state()
+                finally:
+                    e.close()
 
-        op = timed("operational_state", _operational, seconds=8.0)
-        if op is None:
-            op = {"state": "NOT OPERATIONAL: evidence check timed out", "criteria": {}}
-    except Exception as ex:  # pragma: no cover
-        op = {"state": "NOT OPERATIONAL: evidence could not be read (" + redact(str(ex))[:100] + ")", "criteria": {}}
-    info["operational_criteria"] = op["criteria"]
-    data = {"ok": ok, "version": __version__, "checks": checks, "info": info, "live_status": op["state"]}
-    lines = [f"{c.get('status') or ('PASS' if c['ok'] else 'FAIL')}  {c['check']}  {c['detail']}" for c in checks]
-    lines.append("hooks configured: " + ", ".join(f"{r}={v}" for r, v in info["hooks_configured"].items()))
-    lines.append(data["live_status"])
-    lines.append("doctor: " + ("OK" if ok else "PROBLEMS FOUND"))
-    try:
+            op = timed("operational_state", _operational, seconds=8.0)
+            if op is None:
+                op = {"state": "NOT OPERATIONAL: evidence check timed out", "criteria": {}}
+        except Exception as ex:  # pragma: no cover
+            op = {"state": "NOT OPERATIONAL: evidence could not be read (" + redact(str(ex))[:100] + ")", "criteria": {}}
+        info["operational_criteria"] = op["criteria"]
+        data = {"ok": ok, "version": __version__, "checks": checks, "info": info, "live_status": op["state"]}
+        lines = [f"{c.get('status') or ('PASS' if c['ok'] else 'FAIL')}  {c['check']}  {c['detail']}" for c in checks]
+        lines.append("hooks configured: " + ", ".join(f"{r}={v}" for r, v in info["hooks_configured"].items()))
+        lines.append(data["live_status"])
+        lines.append("doctor: " + ("OK" if ok else "PROBLEMS FOUND"))
         _out(args, data, "\n".join(lines))
         return EXIT_OK if ok else EXIT_DOCTOR
     finally:
