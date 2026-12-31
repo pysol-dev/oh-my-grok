@@ -278,7 +278,9 @@ def _doctor_run(deadline: float, fn, *, seconds: float = _DOCTOR_CHECK_SECONDS) 
         proctrack.refuse_spawns()
         proctrack.kill_all()
         thread.join(1.0)
-        proctrack.set_deadline(None)
+        # Leave the deadline expired while an abandoned worker can still run.
+        if not thread.is_alive():
+            proctrack.set_deadline(None)
         raise _DoctorCheckTimeout()
     proctrack.set_deadline(None)
     err = box.get("error")

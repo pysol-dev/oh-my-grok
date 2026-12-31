@@ -453,6 +453,22 @@ def test_status_reports_alive_until_the_heartbeat_is_stale(omg_home):
         lock.release()
 
 
+def test_abandoned_doctor_worker_keeps_the_deadline_expired():
+    from oh_my_grok import cli, proctrack
+
+    proctrack.begin()
+    try:
+        try:
+            cli._doctor_run(time.monotonic() + 5, lambda: time.sleep(2), seconds=0.2)
+        except cli._DoctorCheckTimeout:
+            pass
+        else:
+            raise AssertionError("check should have timed out")
+        assert proctrack.expired() is True
+    finally:
+        proctrack.end()
+
+
 def test_signal_kill_does_not_need_the_tracking_lock():
     """The signal path must finish even when the tracking lock is already held."""
     from oh_my_grok import proctrack
