@@ -453,7 +453,43 @@ def test_status_reports_alive_until_the_heartbeat_is_stale(omg_home):
         lock.release()
 
 
+def test_later_doctor_check_spawns_after_an_earlier_timeout():
+    """A timed-out check must not refuse spawns from the next check."""
+    from oh_my_grok import cli, proctrack
+
+    release = threading.Event()
+    refused = []
+
+    def first():
+        release.wait(3)
+        try:
+            proctrack.run(["/bin/true"], timeout=1)
+            refused.append("spawned")
+        except subprocess.TimeoutExpired:
+            refused.append("refused")
+
+    proctrack.begin()
+    try:
+        try:
+            cli._doctor_run(time.monotonic() + 5, first, seconds=0.2)
+        except cli._DoctorCheckTimeout:
+            pass
+        else:
+            raise AssertionError("first check should have timed out")
+        done = proctrack.run(["/bin/true"], timeout=2)
+        assert done.returncode == 0
+        release.set()
+        deadline = time.time() + 2
+        while time.time() < deadline and not refused:
+            time.sleep(0.05)
+        assert refused == ["refused"]
+    finally:
+        release.set()
+        proctrack.end()
+
+
 def test_abandoned_doctor_worker_keeps_the_deadline_expired():
+    """The next check starts clean. The abandoned worker itself stays refused."""
     from oh_my_grok import cli, proctrack
 
     proctrack.begin()
@@ -464,7 +500,7 @@ def test_abandoned_doctor_worker_keeps_the_deadline_expired():
             pass
         else:
             raise AssertionError("check should have timed out")
-        assert proctrack.expired() is True
+        assert proctrack.expired() is False
     finally:
         proctrack.end()
 

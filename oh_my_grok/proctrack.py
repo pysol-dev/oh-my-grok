@@ -16,6 +16,7 @@ _lock = threading.Lock()
 _active = False
 _deadline: float | None = None
 _refuse = False
+_refused_threads: set[int] = set()
 _children: list[tuple[subprocess.Popen[Any], int]] = []
 
 
@@ -25,6 +26,7 @@ def begin() -> None:
         _active = True
         _deadline = None
         _refuse = False
+        _refused_threads.clear()
         _children.clear()
 
 
@@ -35,7 +37,7 @@ def set_deadline(deadline: float | None) -> None:
 
 
 def expired() -> bool:
-    if _refuse:
+    if _refuse or threading.get_ident() in _refused_threads:
         return True
     with _lock:
         deadline = _deadline
@@ -44,10 +46,19 @@ def expired() -> bool:
 
 
 def refuse_spawns() -> None:
-    """Refuse new children. Safe to call from a signal handler: no lock."""
+    """Refuse new children for the whole doctor process. Safe in a signal handler."""
     global _refuse, _deadline
     _refuse = True
     _deadline = 0.0
+
+
+def refuse_thread(thread_id: int) -> None:
+    """Refuse new children from one timed-out check worker."""
+    _refused_threads.add(thread_id)
+
+
+def release_thread(thread_id: int) -> None:
+    _refused_threads.discard(thread_id)
 
 
 def end() -> None:

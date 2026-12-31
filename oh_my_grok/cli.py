@@ -262,25 +262,27 @@ def _doctor_run(deadline: float, fn, *, seconds: float = _DOCTOR_CHECK_SECONDS) 
     limit = min(float(seconds), remaining)
     box: dict[str, Any] = {}
 
+    from . import proctrack
+
     def worker():
         try:
             box["value"] = fn()
         except Exception as exc:  # noqa: BLE001 - the caller records the failure
             box["error"] = exc
+        finally:
+            proctrack.release_thread(threading.get_ident())
 
-    from . import proctrack
     proctrack.set_deadline(time.monotonic() + limit)
     thread = threading.Thread(target=worker, daemon=True)
     thread.start()
     thread.join(limit)
     if thread.is_alive():
-        from . import proctrack
-        proctrack.refuse_spawns()
+        if thread.ident is not None:
+            proctrack.refuse_thread(thread.ident)
         proctrack.kill_all()
         thread.join(1.0)
-        # Leave the deadline expired while an abandoned worker can still run.
-        if not thread.is_alive():
-            proctrack.set_deadline(None)
+        # The abandoned worker stays refused. The next check uses a new thread.
+        proctrack.set_deadline(None)
         raise _DoctorCheckTimeout()
     proctrack.set_deadline(None)
     err = box.get("error")
