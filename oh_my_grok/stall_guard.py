@@ -141,7 +141,7 @@ def act(engine: Engine, findings: list[dict], *, now: float, wake: bool) -> dict
         if previous and previous.get("state") == finding["state"] and previous.get("delivered"):
             counts["deduped"] += 1
             continue
-        if _legacy_log_covers(previous, finding):
+        if _legacy_log_covers(previous, finding) or _clamped_future_covers(previous, finding, now=now):
             attempts = previous.get("attempts") if previous else 0
             if isinstance(attempts, bool) or not isinstance(attempts, int):
                 attempts = 0
@@ -571,6 +571,29 @@ def _state_recorded_unix(state: str, name: str) -> float | None:
     if parsed is None:
         return None
     return parsed.timestamp()
+
+
+def _clamped_future_covers(previous: dict | None, finding: dict, *, now: float) -> bool:
+    """A delivered clamped token covers the same log after the raw-time upgrade.
+
+    Older builds stored ``<name>:recorded:<tick time>`` for a future timestamp.
+    The current token is the raw future time. Treat that one delivered alert as
+    already sent when the previous token is not itself a future timestamp.
+    """
+    if not previous or not previous.get("delivered"):
+        return False
+    if finding.get("criterion") != "live_fixture_timeout":
+        return False
+    name = finding.get("log")
+    state = finding.get("state")
+    previous_state = previous.get("state")
+    if not isinstance(name, str) or not isinstance(state, str) or not isinstance(previous_state, str):
+        return False
+    recorded = _state_recorded_unix(state, name)
+    previous_recorded = _state_recorded_unix(previous_state, name)
+    if recorded is None or previous_recorded is None:
+        return False
+    return recorded > now and previous_recorded <= now
 
 
 def _legacy_log_covers(previous: dict | None, finding: dict) -> bool:
