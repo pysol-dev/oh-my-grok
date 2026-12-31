@@ -371,7 +371,8 @@ def _one_log(path: Path, *, root: Path, now: float, window: float) -> dict | Non
         return None
     # Content, then the filename. None means neither parsed, so the mtime is the clock
     # only when that mtime is trustworthy after a restore.
-    recorded = _recorded_clock(name, _read_clock_text(resolved))
+    clock_text = _read_clock_text(resolved)
+    recorded = _recorded_clock(name, clock_text)
     if recorded is None:
         if _mtime_untrusted(st, root):
             return None
@@ -395,10 +396,12 @@ def _one_log(path: Path, *, root: Path, now: float, window: float) -> dict | Non
     described = "live" in text.lower() or "fixture" in text.lower()
     if not named and not described:
         return None
+    import hashlib
     return {
         "identity": f"live_fixture_timeout:{name}",
         "state": state,
         "criterion": "live_fixture_timeout",
+        "content_hash": hashlib.sha256(text.encode("utf-8", "replace")).hexdigest(),
         "log": name,
     }
 
@@ -575,7 +578,7 @@ def _state_recorded_unix(state: str, name: str) -> float | None:
 
 
 def _clamped_future_covers(previous: dict[str, object] | None, finding: dict[str, object], *,
-                          now: float, logs_dir: Path) -> bool:
+                          now: float, logs_dir: Path | None = None) -> bool:
     """A delivered clamped token covers the same log after the raw-time upgrade.
 
     Older builds stored the tick time, which matches the delivery ``at``. An
@@ -602,11 +605,9 @@ def _clamped_future_covers(previous: dict[str, object] | None, finding: dict[str
         return False
     if abs(previous_recorded - float(sent_at)) > 2.0:
         return False
-    try:
-        mtime = (logs_dir / name).stat().st_mtime
-    except OSError:
-        return False
-    return mtime <= float(sent_at) + 1.0
+    current_hash = finding.get("content_hash")
+    previous_hash = previous.get("content_hash")
+    return isinstance(previous_hash, str) and previous_hash == current_hash
 
 
 def _legacy_log_covers(previous: dict | None, finding: dict) -> bool:
@@ -736,7 +737,7 @@ def _record(engine: Engine, finding: dict, *, now: float, reason: str, sent: boo
         "attempts": attempts,
         "at": now,
     }
-    for field in ("status", "dispatch_id", "role", "log", "anomaly"):
+    for field in ("status", "dispatch_id", "role", "log", "anomaly", "content_hash"):
         if finding.get(field) is not None:
             fields[field] = finding[field]
     if http_status is not None:
