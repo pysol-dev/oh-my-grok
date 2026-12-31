@@ -18,8 +18,11 @@ def git(args: list[str], cwd: Path | str, timeout: int = 60, check: bool = True)
               "GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE"):
         if k in os.environ:
             env[k] = os.environ[k]
-    cp = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", *args], cwd=str(cwd), env=env, shell=False,
-                        capture_output=True, text=True, timeout=timeout)
+    # HOME is forwarded so git can find the user, but the signing agent is not.
+    # A global commit.gpgsign=true would otherwise fail with "Couldn't find key in agent?".
+    cp = subprocess.run(
+        ["git", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", *args],
+        cwd=str(cwd), env=env, shell=False, capture_output=True, text=True, timeout=timeout)
     if check and cp.returncode != 0:
         raise GateRefused(f"git {args[0]} failed: {cp.stderr.strip()[:500]}")
     return cp
