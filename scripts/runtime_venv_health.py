@@ -2,6 +2,8 @@
 """Report whether a venv satisfies requirements.lock. Extra packages do not fail the check."""
 from __future__ import annotations
 
+import importlib
+import os
 import subprocess
 import sys
 from importlib import metadata
@@ -14,21 +16,30 @@ def lock_names(lock_path: Path) -> list[str]:
         line = raw.strip()
         if not line or line.startswith(("#", "--")) or raw[:1].isspace():
             continue
-        if "==" not in line:
-            continue
-        names.append(line.split("==", 1)[0].strip())
+        if "==" in line:
+            names.append(line.split("==", 1)[0].strip())
     return names
 
 
-def distribution_files_present(name: str) -> bool:
-    try:
-        dist = metadata.distribution(name)
-    except metadata.PackageNotFoundError:
-        return False
-    files = list(dist.files or [])
-    if not files:
-        return True
-    return any(Path(str(dist.locate_file(item))).exists() for item in files)
+def top_level_modules(dist: metadata.Distribution) -> list[str]:
+    text = dist.read_text("top_level.txt")
+    if text:
+        return [line.strip() for line in text.splitlines() if line.strip() and not line.startswith("_")]
+    names: set[str] = set()
+    for item in dist.files or []:
+        parts = Path(str(item)).parts
+        if not parts:
+            continue
+        head = parts[0]
+        if head.endswith((".dist-info", ".data")) or head in {".", ".."}:
+            continue
+        names.add(head.removesuffix(".py"))
+    return sorted(name for name in names if name and not name.startswith("_"))
+
+
+def module_present(dist: metadata.Distribution, name: str) -> bool:
+    root = Path(str(dist.locate_file("")))
+    return (root / name).exists() or (root / f"{name}.py").exists()
 
 
 def pip_check_conflicts() -> list[str]:
@@ -51,17 +62,30 @@ def main(argv: list[str]) -> int:
     if len(argv) != 2:
         print("usage: runtime_venv_health.py REQUIREMENTS_LOCK", file=sys.stderr)
         return 2
-    lock_path = Path(argv[1])
+    lock_path = Path(argv[1]).resolve()
+    os.chdir(lock_path.parent)
     names = lock_names(lock_path)
     locked = set(names)
     for name in names:
-        if not distribution_files_present(name):
+        try:
+            dist = metadata.distribution(name)
+        except metadata.PackageNotFoundError:
             print(name)
             return 1
-    try:
-        import mcp  # noqa: F401
-    except ImportError:
-        print("mcp")
+        modules = top_level_modules(dist)
+        if not modules or any(not module_present(dist, module) for module in modules):
+            print(name)
+            return 1
+        for module in modules:
+            try:
+                importlib.import_module(module)
+            except Exception:  # noqa: BLE001
+                print(name)
+                return 1
+    pip = Path(sys.executable).resolve().parent / "pip"
+    probe = subprocess.run([str(pip), "--version"], capture_output=True, text=True, check=False)
+    if probe.returncode != 0:
+        print("pip")
         return 1
     extras = []
     for line in pip_check_conflicts():

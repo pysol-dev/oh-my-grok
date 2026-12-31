@@ -169,7 +169,7 @@ def _segment_invokes_boot_ensure(words: list[str]) -> bool:
             elif index < len(words) and words[index].startswith("-"):
                 index += 1
             continue
-        if word in _BOOT_HOOK_PREFIXES or word.rsplit("/", 1)[-1] in {"bash", "sh"}:
+        if word in _BOOT_HOOK_PREFIXES or word.rsplit("/", 1)[-1] in {"bash", "sh", "env"}:
             index += 1
             continue
         return _is_boot_script(word)
@@ -180,7 +180,7 @@ def _line_invokes_boot_ensure(line: str) -> bool:
     tokens = _shell_tokens(_shell_code(line))
     segment: list[str] = []
     for token in tokens + [";"]:
-        if token in _BOOT_HOOK_BREAKS:
+        if token in {";", "&&", "||", "|", "&"} or (token in _BOOT_HOOK_BREAKS and not segment):
             if _segment_invokes_boot_ensure(segment):
                 return True
             segment = []

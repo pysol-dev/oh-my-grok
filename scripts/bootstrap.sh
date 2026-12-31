@@ -116,79 +116,89 @@ install_runtime_lock() {
     -r "$ROOT/requirements.lock"
 }
 
-# Restore a venv saved by an interrupted swap. Drop a leftover staging tree.
-# The aside copy is removed only when the live venv already passes the health check.
-recover_runtime_venv() {
-  local live="$ROOT/.venv" aside="$ROOT/.venv.bootstrap-aside" staging="$ROOT/.venv.bootstrap-new"
-  rm -rf "$staging"
-  [ -e "$aside" ] || return 0
-  if runtime_tree_ok "$live"; then
-    rm -rf "$aside"
-    return 0
-  fi
-  if [ -e "$live" ]; then
-    rm -rf "$live"
-  fi
-  mv "$aside" "$live"
+release_name() {
+  local digest
+  digest="$(printf '%s\n' "$("$SYS_PY" -P -c 'import sys; print("%d.%d" % sys.version_info[:2])')" \
+    | cat - "$ROOT/requirements.lock" | sha256sum | awk '{print substr($1,1,12)}')"
+  printf '%s-%s\n' "$digest" "$(date +%s)-$RANDOM"
 }
 
-# Build the replacement away from the live venv. Swap only after the staging tree is healthy.
-# venv shebangs and pyvenv.cfg record the staging path, so rewrite them after the rename.
+active_release() {
+  if [ -L "$ROOT/.venv" ] || [ -d "$ROOT/.venv" ]; then
+    readlink -f "$ROOT/.venv" 2>/dev/null || true
+  fi
+}
+
+# Drop releases that nothing points at. Never delete the target of .venv.
+gc_releases() {
+  local active previous="" dir
+  active="$(active_release)"
+  [ -n "$active" ] || return 0
+  previous="$(
+    {
+      if [ -d "$ROOT/.venvs" ]; then
+        find "$ROOT/.venvs" -mindepth 1 -maxdepth 1 -type d ! -path "$active" -printf '%T@ %p\n' 2>/dev/null
+      fi
+      if [ -d "$ROOT/.venv.bootstrap-aside" ]; then
+        find "$ROOT/.venv.bootstrap-aside" -maxdepth 0 -printf '%T@ %p\n' 2>/dev/null
+      fi
+    } | sort -nr | awk 'NR==1 {print $2}'
+  )"
+  if [ -d "$ROOT/.venvs" ]; then
+    for dir in "$ROOT/.venvs"/*; do
+      [ -d "$dir" ] || continue
+      [ "$dir" = "$active" ] && continue
+      [ -n "$previous" ] && [ "$dir" = "$previous" ] && continue
+      rm -rf "$dir"
+    done
+  fi
+  if [ -d "$ROOT/.venv.bootstrap-aside" ] \
+      && [ "$(readlink -f "$ROOT/.venv.bootstrap-aside")" != "$active" ] \
+      && [ "$ROOT/.venv.bootstrap-aside" != "$previous" ]; then
+    rm -rf "$ROOT/.venv.bootstrap-aside"
+  fi
+  rm -f "$ROOT/.venv.switch"
+}
+
+# Build a release at its final path, then point .venv at it with rename(2).
 rebuild_venv() {
-  local live="$ROOT/.venv" aside="$ROOT/.venv.bootstrap-aside" staging="$ROOT/.venv.bootstrap-new"
-  rm -rf "$staging"
-  bootstrap_pause after-staging-dir
-  if ! "$SYS_PY" -P -m venv "$staging"; then
-    rm -rf "$staging"
+  local dest previous=""
+  mkdir -p "$ROOT/.venvs"
+  dest="$ROOT/.venvs/$(release_name)"
+  bootstrap_pause mid-build
+  if ! "$SYS_PY" -P -m venv "$dest" || ! install_runtime_lock "$dest/bin/python" || ! runtime_tree_ok "$dest"; then
+    rm -rf "$dest"
     return 1
   fi
-  bootstrap_pause after-staging
-  bootstrap_pause mid-install
-  if ! install_runtime_lock "$staging/bin/python" || ! runtime_tree_ok "$staging"; then
-    rm -rf "$staging"
-    return 1
+  bootstrap_pause after-health
+  previous="$(active_release)"
+  ln -s "$dest" "$ROOT/.venv.switch"
+  bootstrap_pause before-swap
+  if [ -e "$ROOT/.venv" ] && [ ! -L "$ROOT/.venv" ]; then
+    mv "$ROOT/.venv" "$ROOT/.venv.bootstrap-aside"
   fi
-  if [ -e "$live" ]; then
-    if [ -e "$aside" ] && runtime_tree_ok "$live"; then
-      rm -rf "$aside"
-    elif [ -e "$aside" ]; then
-      rm -rf "$staging"
-      return 1
-    fi
-    mv "$live" "$aside"
-    bootstrap_pause after-move-aside
-  fi
-  mv "$staging" "$live"
+  mv -T "$ROOT/.venv.switch" "$ROOT/.venv"
   bootstrap_pause after-swap
-  # venv --upgrade rewrites pyvenv.cfg but leaves staging paths in shebangs and activate.
-  "$SYS_PY" -P -m venv --upgrade "$live" || true
-  "$SYS_PY" -P - "$staging" "$live" <<'PY'
-import sys
-from pathlib import Path
-old, new = sys.argv[1].encode(), sys.argv[2].encode()
-root = Path(sys.argv[2])
-paths = [root / "pyvenv.cfg"]
-bindir = root / "bin"
-if bindir.is_dir():
-    paths.extend(bindir.iterdir())
-for path in paths:
-    if not path.is_file() or path.is_symlink():
-        continue
-    data = path.read_bytes()
-    if old in data:
-        path.write_bytes(data.replace(old, new))
-PY
-  if ! runtime_tree_ok "$live"; then
-    rm -rf "$live"
-    if [ -e "$aside" ]; then
-      mv "$aside" "$live"
+  if ! runtime_deps_ok; then
+    if [ -n "$previous" ] && [ -d "$previous" ]; then
+      ln -s "$previous" "$ROOT/.venv.switch"
+      mv -T "$ROOT/.venv.switch" "$ROOT/.venv"
+    elif [ -d "$ROOT/.venv.bootstrap-aside" ]; then
+      rm -f "$ROOT/.venv"
+      mv "$ROOT/.venv.bootstrap-aside" "$ROOT/.venv"
     fi
     return 1
   fi
-  if [ -e "$aside" ] && runtime_tree_ok "$live"; then
-    rm -rf "$aside"
-  fi
+  bootstrap_pause mid-gc
+  gc_releases
   return 0
+}
+
+recover_runtime_venv() {
+  if [ ! -e "$ROOT/.venv" ] && [ -d "$ROOT/.venv.bootstrap-aside" ]; then
+    mv "$ROOT/.venv.bootstrap-aside" "$ROOT/.venv"
+  fi
+  gc_releases
 }
 
 # --- runtime venv ---------------------------------------------------------------------------------------------

@@ -6,6 +6,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -269,31 +270,60 @@ def _break_venv_python(repo: Path) -> None:
     py.chmod(0o755)
 
 
-def test_staged_rebuild_rewrites_venv_paths(tmp_path):
+def test_release_venv_keeps_its_birth_paths(tmp_path):
     repo = _temp_runtime_repo(tmp_path)
     _break_venv_python(repo)
     rebuilt = subprocess.run(
         [str(repo / "scripts" / "bootstrap.sh"), "--no-tools"],
         capture_output=True, text=True, timeout=180, check=False)
     assert rebuilt.returncode == 0, rebuilt.stderr
+    assert (repo / ".venv").is_symlink()
+    release = (repo / ".venv").resolve()
+    assert release.parent == (repo / ".venvs").resolve()
     pip = (repo / ".venv" / "bin" / "pip").read_text().splitlines()[0]
-    assert str(repo / ".venv" / "bin") in pip
-    assert ".venv.bootstrap-new" not in pip
-    cfg = (repo / ".venv" / "pyvenv.cfg").read_text()
-    assert str(repo / ".venv") in cfg
-    assert ".venv.bootstrap-new" not in cfg
-    assert not (repo / ".venv.bootstrap-new").exists()
-    assert not (repo / ".venv.bootstrap-aside").exists()
+    assert str(release / "bin") in pip
+    assert str(repo / ".venv" / "bin") not in pip
+    probe = subprocess.run(
+        [str(repo / ".venv" / "bin" / "pip"), "--version"],
+        capture_output=True, text=True, timeout=30, check=False)
+    assert probe.returncode == 0, probe.stderr
 
 
-@pytest.mark.parametrize("step", ["after-staging", "mid-install", "after-move-aside", "after-swap"])
-def test_killed_rebuild_recovers_without_looping(tmp_path, step):
+def test_healthy_real_venv_is_left_in_place(tmp_path):
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    shutil.copy(ROOT / "scripts" / "bootstrap.sh", repo / "scripts" / "bootstrap.sh")
+    shutil.copy(ROOT / "scripts" / "runtime_venv_health.py", repo / "scripts" / "runtime_venv_health.py")
+    shutil.copy(ROOT / "requirements.lock", repo / "requirements.lock")
+    shutil.copytree(ROOT / "oh_my_grok", repo / "oh_my_grok", ignore=shutil.ignore_patterns("__pycache__"))
+    subprocess.run([sys.executable, "-P", "-m", "venv", str(repo / ".venv")], check=True, timeout=60)
+    subprocess.run(
+        [str(repo / ".venv" / "bin" / "python"), "-P", "-m", "pip", "install", "-q",
+         "--require-hashes", "-r", str(repo / "requirements.lock")],
+        check=True, timeout=180)
+    assert (repo / ".venv").is_dir() and not (repo / ".venv").is_symlink()
+    marker = repo / ".venv" / "keep-me"
+    marker.write_text("healthy\n")
+    again = subprocess.run(
+        [str(repo / "scripts" / "bootstrap.sh"), "--no-tools"],
+        capture_output=True, text=True, timeout=180, check=False)
+    assert again.returncode == 0, again.stderr
+    assert not (repo / ".venv").is_symlink()
+    assert marker.read_text() == "healthy\n"
+
+
+@pytest.mark.parametrize("offline", [False, True])
+@pytest.mark.parametrize("step", ["mid-build", "after-health", "before-swap", "after-swap", "mid-gc"])
+def test_killed_rebuild_recovers_without_looping(tmp_path, step, offline):
     repo = _temp_runtime_repo(tmp_path)
     marker = repo / ".venv" / "keep-me"
     marker.write_text("original\n")
     _break_venv_python(repo)
     env = os.environ.copy()
     env["OMG_BOOTSTRAP_PAUSE_AT"] = step
+    if offline:
+        env["PIP_NO_INDEX"] = "1"
+        env["PIP_FIND_LINKS"] = str(tmp_path / "no-wheels")
     proc = subprocess.Popen(
         [str(repo / "scripts" / "bootstrap.sh"), "--no-tools"],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
@@ -306,14 +336,15 @@ def test_killed_rebuild_recovers_without_looping(tmp_path, step):
     if not pause.exists():
         proc.kill()
         _stdout, stderr = proc.communicate(timeout=10)
+        if offline:
+            assert marker.read_text() == "original\n"
+            return
         raise AssertionError(stderr or "bootstrap exited before pause")
     proc.kill()
     proc.wait(timeout=10)
     pause.unlink()
-    if step in {"after-staging", "mid-install"}:
+    if step in {"mid-build", "after-health", "before-swap"}:
         assert marker.read_text() == "original\n"
-    elif step == "after-move-aside":
-        assert (repo / ".venv.bootstrap-aside" / "keep-me").read_text() == "original\n"
     recovered = subprocess.run(
         [str(repo / "scripts" / "bootstrap.sh"), "--no-tools"],
         capture_output=True, text=True, timeout=180, check=False)
@@ -322,12 +353,36 @@ def test_killed_rebuild_recovers_without_looping(tmp_path, step):
         [str(repo / ".venv" / "bin" / "python"), "-P", "-c", "import mcp"],
         capture_output=True, text=True, timeout=30, check=False)
     assert probe.returncode == 0, probe.stderr
-    assert not (repo / ".venv.bootstrap-aside").exists()
-    assert not (repo / ".venv.bootstrap-new").exists()
     again = subprocess.run(
         [str(repo / "scripts" / "bootstrap.sh"), "--no-tools"],
         capture_output=True, text=True, timeout=180, check=False)
     assert again.returncode == 0, again.stderr
+
+
+def test_missing_lock_package_code_triggers_repair(tmp_path):
+    repo = _temp_runtime_repo(tmp_path)
+    site = next((repo / ".venv" / "lib").glob("python3*/site-packages"))
+    target = site / "pyflakes"
+    assert target.is_dir()
+    shutil.rmtree(target)
+    repaired = subprocess.run(
+        [str(repo / "scripts" / "bootstrap.sh"), "--no-tools"],
+        capture_output=True, text=True, timeout=180, check=False)
+    assert repaired.returncode == 0, repaired.stderr
+    probe = subprocess.run(
+        [str(repo / ".venv" / "bin" / "python"), "-P", "-c", "import pyflakes"],
+        capture_output=True, text=True, timeout=30, check=False)
+    assert probe.returncode == 0, probe.stderr
+
+
+def test_bootstrap_works_when_the_checkout_path_has_spaces(tmp_path):
+    parent = tmp_path / "my repo"
+    parent.mkdir()
+    repo = _temp_runtime_repo(parent)
+    probe = subprocess.run(
+        [str(repo / ".venv" / "bin" / "python"), "-P", "-c", "import mcp"],
+        capture_output=True, text=True, timeout=30, check=False)
+    assert probe.returncode == 0, probe.stderr
 
 
 def test_extra_package_pip_conflict_does_not_rebuild(tmp_path):
@@ -497,11 +552,27 @@ def test_log_redacts_secret_values(omg_home, tmp_path, monkeypatch):
     assert "[REDACTED]" in log
 
 
+def test_sourcing_the_hook_does_not_change_umask(tmp_path):
+    before = subprocess.run(["bash", "-lc", "umask"], capture_output=True, text=True, check=False).stdout
+    script = (
+        "umask 022; before=$(umask); "
+        f"source {SCRIPT}; "
+        "after=$(umask); "
+        "printf '%s %s\\n' \"$before\" \"$after\""
+    )
+    result = subprocess.run(["bash", "-lc", script], capture_output=True, text=True, timeout=15, check=False)
+    assert result.returncode == 0, result.stderr
+    left, right = result.stdout.split()
+    assert left == right
+    assert before is not None
+
+
 def test_checkout_cd_failure_logs_and_exits_zero():
     text = SCRIPT.read_text()
     assert 'cd "$_boot_ensure_root" 2>/dev/null' in text
     assert "checkout cd failed" in text
     assert "umask 077" in text
+    assert 'umask "$old_umask"' in text
     assert "chmod 600" in text
     assert "exit 0" in text
 
@@ -564,6 +635,9 @@ def test_boot_hook_status_reads_dotfiles_and_does_not_write(tmp_path):
     bashrc.write_text('echo "/opt/omg/scripts/boot-ensure.sh"\n')
     echoed_path = boot_hook_status(tmp_path)
     assert echoed_path["status"] == "WARN"
+    bashrc.write_text('echo "else" /opt/omg/scripts/boot-ensure.sh\n')
+    echoed_else = boot_hook_status(tmp_path)
+    assert echoed_else["status"] == "WARN"
     for line in (
         "bash /opt/omg/scripts/boot-ensure.sh",
         "sh /opt/omg/scripts/boot-ensure.sh",
@@ -574,8 +648,10 @@ def test_boot_hook_status_reads_dotfiles_and_does_not_write(tmp_path):
         "nice /opt/omg/scripts/boot-ensure.sh",
         '"/tmp/my omg/scripts/boot-ensure.sh"',
         "/bin/bash /opt/omg/scripts/boot-ensure.sh",
+        "/usr/bin/env bash /opt/omg/scripts/boot-ensure.sh",
         "if [ -x /opt/omg/scripts/boot-ensure.sh ]; then /opt/omg/scripts/boot-ensure.sh; fi",
     ):
+
         bashrc.write_text(line + "\n")
         assert boot_hook_status(tmp_path)["status"] == "PASS", line
     bashrc.write_text(HOOK_LINE + "\n")

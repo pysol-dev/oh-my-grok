@@ -8,7 +8,6 @@
 # Honors OMG_HOME / OMO_HOME, OMG_CONFIG_DIR / OMO_CONFIG_DIR, OMG_WATCHDOG_AUTOSTART=0,
 # and state/watchdog/stop. Does not clear the stop marker. Does not edit dotfiles.
 set -u
-umask 077
 
 _boot_ensure_self="$(readlink -f "${BASH_SOURCE[0]}")"
 _boot_ensure_root="$(cd "$(dirname "$_boot_ensure_self")/.." 2>/dev/null && pwd)" || _boot_ensure_root=""
@@ -28,11 +27,14 @@ _boot_ensure_runtime() {
 
 if [ -z "$_boot_ensure_root" ] || ! cd "$_boot_ensure_root" 2>/dev/null; then
   _boot_ensure_cd_home="$(_boot_ensure_runtime)"
-  mkdir -p "$_boot_ensure_cd_home/state/logs" 2>/dev/null || true
-  _boot_ensure_cd_log="$_boot_ensure_cd_home/state/logs/boot-ensure.log"
-  printf '%s checkout cd failed\n' "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" \
-    >> "$_boot_ensure_cd_log" 2>/dev/null || true
-  chmod 600 "$_boot_ensure_cd_log" 2>/dev/null || true
+  (
+    umask 077
+    mkdir -p "$_boot_ensure_cd_home/state/logs" 2>/dev/null || true
+    _boot_ensure_cd_log="$_boot_ensure_cd_home/state/logs/boot-ensure.log"
+    printf '%s checkout cd failed\n' "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" \
+      >> "$_boot_ensure_cd_log" 2>/dev/null || true
+    chmod 600 "$_boot_ensure_cd_log" 2>/dev/null || true
+  )
   if [ "${BASH_SOURCE[0]}" != "$0" ]; then
     return 0
   fi
@@ -97,7 +99,8 @@ _boot_ensure_checkout_ok() {
 }
 
 _boot_ensure_worker() {
-  local runtime state logs lock log py reason
+  local runtime state logs lock log py reason old_umask
+  umask 077
   runtime="$(_boot_ensure_runtime)"
   state="$runtime/state"
   logs="$state/logs"
@@ -168,7 +171,10 @@ _boot_ensure_worker() {
 
 _boot_ensure_main() {
   if [ "${OMG_BOOT_ENSURE_WORKER:-}" = "1" ] || [ "${OMG_BOOT_ENSURE_FOREGROUND:-}" = "1" ]; then
+    local old_umask
+    old_umask="$(umask)"
     _boot_ensure_worker
+    umask "$old_umask"
     return 0
   fi
   # Detach before any venv, bootstrap, or watchdog work so shell startup stays fast.
