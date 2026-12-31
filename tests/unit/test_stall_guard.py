@@ -668,10 +668,31 @@ def test_future_timestamp_is_clamped_and_does_not_stay_in_window(omg_home):
         name = "live-fixture-future.json"
         body = _harness_body(created_at=future)
         _plant(name, body, NOW)
-        clamped = stall_guard._recorded_clock(name, body, now=NOW)
-        assert clamped is not None and abs(clamped.timestamp() - NOW) < 1
+        recorded = stall_guard._recorded_clock(name, body)
+        assert recorded is not None and abs(recorded.timestamp() - (NOW + 3600)) < 1
+        clamped = stall_guard._clamp_clock(recorded, NOW)
+        assert abs(clamped.timestamp() - NOW) < 1
         watchdog.tick(engine, now=NOW)
         assert transport.n == 1
+    finally:
+        engine.close()
+
+
+def test_future_timestamp_alerts_once_across_ticks(omg_home):
+    """A future TIMEOUT timestamp must keep one dedupe key, so later ticks do not re-alert."""
+    transport, engine = _open_guard()
+    try:
+        future = datetime.fromtimestamp(NOW + 3600, UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        name = "live-fixture-future-dedupe.json"
+        _plant(name, _harness_body(created_at=future), NOW)
+        watchdog.tick(engine, now=NOW)
+        watchdog.tick(engine, now=NOW + 30)
+        watchdog.tick(engine, now=NOW + 90)
+        assert transport.n == 1
+        rows = [row for row in _rows(engine.conn) if row.get("log") == name]
+        assert rows and rows[-1]["state"].startswith(f"{name}:recorded:")
+        assert stall_guard._clock_token(
+            datetime.fromtimestamp(NOW + 3600, UTC)) in rows[-1]["state"]
     finally:
         engine.close()
 

@@ -370,16 +370,19 @@ def _one_log(path: Path, *, root: Path, now: float, window: float) -> dict | Non
         return None
     # Content, then the filename. None means neither parsed, so the mtime is the clock
     # only when that mtime is trustworthy after a restore.
-    recorded = _recorded_clock(name, _read_clock_text(resolved), now=now)
+    recorded = _recorded_clock(name, _read_clock_text(resolved))
     if recorded is None:
         if _mtime_untrusted(st, root):
             return None
         if now - st.st_mtime > window:
             return None
         state = f"{name}:{st.st_mtime_ns}"
-    elif now - recorded.timestamp() > window:
-        return None
     else:
+        # Clamp only for the window check. The dedupe token stays the raw parsed
+        # time so a future timestamp does not change identity on every tick.
+        effective = _clamp_clock(recorded, now)
+        if now - effective.timestamp() > window:
+            return None
         state = f"{name}:recorded:{_clock_token(recorded)}"
     text = _tail(resolved)
     if text is None:
@@ -399,12 +402,12 @@ def _one_log(path: Path, *, root: Path, now: float, window: float) -> dict | Non
     }
 
 
-def _recorded_clock(name: str, text: str | None, *, now: float) -> datetime | None:
+def _recorded_clock(name: str, text: str | None) -> datetime | None:
     """Latest in-content timestamp, else the filename stamp. ``None`` when neither parses.
 
     A parsed value is timezone-aware UTC. Naive text is read as UTC, matching ``db.utcnow``
-    consumers. Future values are clamped to ``now``. The caller falls back to mtime only when
-    this returns ``None``; a parsed time outside the window is not an alert.
+    consumers. The raw value is returned unchanged so the dedupe token stays stable. The
+    caller clamps only when deciding whether that time is inside the window.
     """
     found: list[datetime] = []
     if text:
@@ -413,11 +416,8 @@ def _recorded_clock(name: str, text: str | None, *, now: float) -> datetime | No
             found.append(content)
         found.extend(_line_clocks(text))
     if found:
-        return _clamp_clock(max(found), now)
-    filename = _filename_clock(name)
-    if filename is None:
-        return None
-    return _clamp_clock(filename, now)
+        return max(found)
+    return _filename_clock(name)
 
 
 def _content_clock(text: str) -> datetime | None:
