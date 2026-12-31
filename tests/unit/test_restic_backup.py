@@ -1653,6 +1653,12 @@ def test_check_sweeps_tmp_copies_left_by_a_dead_owner(omg_home, tmp_path, monkey
         shutil.rmtree(huge)
     huge.mkdir()
     os.utime(huge, (time.time() - 7200, time.time() - 7200))
+    active_restore = Path("/tmp") / "omg-restore-active-legacy"
+    if active_restore.exists():
+        import shutil
+        shutil.rmtree(active_restore)
+    active_restore.mkdir()
+    os.utime(active_restore, (time.time() - 7200, time.time() - 7200))
     legacy = Path("/tmp") / "omg-check-db-legacy"
     if legacy.exists():
         import shutil
@@ -1664,6 +1670,9 @@ def test_check_sweeps_tmp_copies_left_by_a_dead_owner(omg_home, tmp_path, monkey
     assert not reused.exists()
     assert not huge.exists()
     assert not legacy.exists()
+    assert active_restore.is_dir()
+    import shutil
+    shutil.rmtree(active_restore, ignore_errors=True)
     start = recover._pid_starttime(os.getpid())
     live = Path("/tmp") / f"omg-check-db-{os.getpid()}-{start}-live"
     live.mkdir()

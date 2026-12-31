@@ -163,6 +163,10 @@ def sweep_stale_check_temps() -> None:
             continue
         owner = _check_temp_owner(path.name)
         if owner is None:
+            # Restore and restic cache dirs can outlive an hour while still in use.
+            # Only age-sweep legacy check dirs, which --check does not keep that long.
+            if not path.name.startswith("omg-check-db-"):
+                continue
             if now - info.st_mtime < _LEGACY_TEMP_AGE_SECONDS:
                 continue
             shutil.rmtree(path, ignore_errors=True)
@@ -621,7 +625,7 @@ def _recover_locked(paths, repo, password, timeout, *, check, runner, now, hostn
         return EXIT_VERIFY
     if stopped is not None:
         return stopped
-    staging = _make_check_temp("omg-restore-") if check else Path(tempfile.mkdtemp(prefix="omg-restore-", dir="/tmp"))
+    staging = _make_check_temp("omg-restore-")
     try:
         listed = call_restic(paths, repo, ["snapshots", "--json"], password=password, timeout=timeout, runner=runner)
         if listed.returncode == 12:
