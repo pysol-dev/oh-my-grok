@@ -850,6 +850,74 @@ def test_missing_flock_logs_one_line_and_stays_silent(omg_home, tmp_path):
     assert log.count("flock unavailable") == 1
 
 
+def _wrapper_python(directory: Path, marker: Path, name: str = "python3") -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    wrapper = directory / name
+    real = Path(sys.executable).resolve()
+    wrapper.write_text(
+        "#!/usr/bin/env bash\n"
+        f"printf 'used\\n' >> {str(marker)!r}\n"
+        f"exec {str(real)!r} \"$@\"\n"
+    )
+    wrapper.chmod(0o755)
+    return wrapper
+
+
+def test_bootstrap_uses_an_explicit_interpreter_from_the_original_path(tmp_path):
+    """A name that exists only on the caller PATH must still run after PATH is locked down."""
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    shutil.copy(ROOT / "scripts" / "bootstrap.sh", repo / "scripts" / "bootstrap.sh")
+    shutil.copy(ROOT / "scripts" / "runtime_venv_health.py", repo / "scripts" / "runtime_venv_health.py")
+    shutil.copy(ROOT / "requirements.lock", repo / "requirements.lock")
+    shutil.copytree(ROOT / "oh_my_grok", repo / "oh_my_grok", ignore=shutil.ignore_patterns("__pycache__"))
+    marker = tmp_path / "explicit.used"
+    bindir = tmp_path / "custom-bin"
+    _wrapper_python(bindir, marker, "omg-custom-python")
+    env = os.environ.copy()
+    env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
+    env["OMG_BOOTSTRAP_PYTHON"] = "omg-custom-python"
+    result = subprocess.run(
+        [str(repo / "scripts" / "bootstrap.sh"), "--check", "--no-tools"],
+        capture_output=True, text=True, timeout=60, check=False, env=env)
+    assert result.returncode in (0, 8), result.stderr
+    assert marker.is_file() and "used" in marker.read_text()
+
+
+def test_bootstrap_falls_back_to_python3_from_the_original_path(tmp_path):
+    """When the fixed PATH has no python3, use the absolute python3 from the caller PATH."""
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    source = (ROOT / "scripts" / "bootstrap.sh").read_text()
+    locked = 'PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"'
+    assert locked in source
+    safe = tmp_path / "safe-bin"
+    safe.mkdir()
+    for name in ("bash", "flock", "readlink", "dirname", "sha256sum", "awk", "head", "sort",
+                 "cut", "find", "date", "mkdir", "chmod", "cp", "mv", "rm", "ln", "cat",
+                 "sleep", "tr", "wc", "touch"):
+        src = shutil.which(name)
+        if src:
+            os.symlink(src, safe / name)
+    (repo / "scripts" / "bootstrap.sh").write_text(source.replace(locked, f'PATH="{safe}"'))
+    os.chmod(repo / "scripts" / "bootstrap.sh", 0o755)
+    shutil.copy(ROOT / "scripts" / "runtime_venv_health.py", repo / "scripts" / "runtime_venv_health.py")
+    shutil.copy(ROOT / "requirements.lock", repo / "requirements.lock")
+    shutil.copytree(ROOT / "oh_my_grok", repo / "oh_my_grok", ignore=shutil.ignore_patterns("__pycache__"))
+    marker = tmp_path / "fallback.used"
+    bindir = tmp_path / "orig-bin"
+    _wrapper_python(bindir, marker, "python3")
+    env = os.environ.copy()
+    env["PATH"] = str(bindir)
+    env.pop("OMG_BOOTSTRAP_PYTHON", None)
+    env.pop("OMO_BOOTSTRAP_PYTHON", None)
+    result = subprocess.run(
+        [str(repo / "scripts" / "bootstrap.sh"), "--check", "--no-tools"],
+        capture_output=True, text=True, timeout=60, check=False, env=env)
+    assert "need Python" not in result.stderr
+    assert marker.is_file() and "used" in marker.read_text()
+
+
 def test_bootstrap_lock_serializes_concurrent_check(tmp_path):
     lock = ROOT / ".bootstrap.lock"
     holder = subprocess.Popen(["flock", str(lock), "sleep", "1.2"])

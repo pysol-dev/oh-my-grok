@@ -1,4 +1,54 @@
 #!/bin/bash
+# Keep a caller-provided interpreter usable after PATH is locked down. Resolve it
+# to an absolute path first: OMG_BOOTSTRAP_PYTHON / OMO_BOOTSTRAP_PYTHON, else
+# python3 from the original PATH. The fixed PATH below still hides the rest of
+# the caller environment from later commands.
+_OMG_ORIG_PATH="${PATH-}"
+
+_omg_abs_exe() {
+  local candidate="$1" resolved=""
+  [ -n "$candidate" ] || return 1
+  case "$candidate" in
+    /*) ;;
+    */*)
+      resolved="$(cd "$(dirname "$candidate")" 2>/dev/null && pwd)/$(basename "$candidate")"
+      candidate="$resolved"
+      ;;
+    *) return 1 ;;
+  esac
+  if [ -x /usr/bin/readlink ]; then
+    resolved="$(/usr/bin/readlink -f "$candidate" 2>/dev/null || true)"
+    [ -n "$resolved" ] && candidate="$resolved"
+  fi
+  [ -x "$candidate" ] && [ ! -d "$candidate" ] || return 1
+  printf '%s\n' "$candidate"
+}
+
+_omg_which_on_path() {
+  local name="$1" path="$2" dir cand
+  [ -n "$name" ] || return 1
+  case "$name" in
+    /*|*/*) _omg_abs_exe "$name"; return $? ;;
+  esac
+  local IFS=:
+  for dir in $path; do
+    [ -n "$dir" ] || dir="."
+    cand="$dir/$name"
+    if [ -x "$cand" ] && [ ! -d "$cand" ]; then
+      _omg_abs_exe "$cand"
+      return $?
+    fi
+  done
+  return 1
+}
+
+_OMG_EXPLICIT_PY=""
+_omg_explicit="${OMG_BOOTSTRAP_PYTHON:-${OMO_BOOTSTRAP_PYTHON:-}}"
+if [ -n "$_omg_explicit" ]; then
+  _OMG_EXPLICIT_PY="$(_omg_which_on_path "$_omg_explicit" "$_OMG_ORIG_PATH" || true)"
+fi
+_OMG_ORIG_PYTHON3="$(_omg_which_on_path python3 "$_OMG_ORIG_PATH" || true)"
+
 PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 # Reproducible install for a fresh clone. Idempotent. Never uses sudo and never installs system packages.
 #
@@ -57,10 +107,20 @@ say() { printf '%s\n' "$*"; }
 bad() { printf 'MISSING: %s\n' "$*" >&2; problems=$((problems + 1)); }
 
 pick_python() {
-  for c in "${OMG_BOOTSTRAP_PYTHON:-${OMO_BOOTSTRAP_PYTHON:-}}" python3.13 python3.12 python3; do
-    [ -n "$c" ] && command -v "$c" >/dev/null 2>&1 || continue
-    if "$c" -P -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)' 2>/dev/null; then
-      command -v "$c"; return 0
+  local c resolved
+  # Explicit interpreter (already absolute), then names on the fixed PATH, then
+  # the python3 that the original PATH resolved before it was replaced.
+  for c in "$_OMG_EXPLICIT_PY" python3.13 python3.12 python3 "$_OMG_ORIG_PYTHON3"; do
+    [ -n "$c" ] || continue
+    if [ -x "$c" ] && [ ! -d "$c" ]; then
+      resolved="$c"
+    else
+      resolved="$(command -v "$c" 2>/dev/null || true)"
+    fi
+    [ -n "$resolved" ] || continue
+    if "$resolved" -P -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)' 2>/dev/null; then
+      printf '%s\n' "$resolved"
+      return 0
     fi
   done
   return 1
