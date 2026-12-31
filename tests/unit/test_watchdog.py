@@ -453,6 +453,39 @@ def test_status_reports_alive_until_the_heartbeat_is_stale(omg_home):
         lock.release()
 
 
+def test_refusal_is_cleared_when_the_timed_out_worker_exits_before_refuse(monkeypatch):
+    """A worker that exits before refusal is recorded must not poison the next check."""
+    from oh_my_grok import cli, proctrack
+
+    real_refuse = proctrack.refuse_thread
+
+    def refuse_after_exit(thread_id):
+        deadline = time.time() + 2
+        while time.time() < deadline:
+            alive = any(t.ident == thread_id and t.is_alive() for t in threading.enumerate())
+            if not alive:
+                break
+            time.sleep(0.01)
+        real_refuse(thread_id)
+
+    monkeypatch.setattr(proctrack, "refuse_thread", refuse_after_exit)
+    proctrack.begin()
+    try:
+        try:
+            cli._doctor_run(time.monotonic() + 5, lambda: time.sleep(0.35), seconds=0.2)
+        except cli._DoctorCheckTimeout:
+            pass
+        else:
+            raise AssertionError("first check should have timed out")
+        done = cli._doctor_run(
+            time.monotonic() + 5,
+            lambda: proctrack.run(["/bin/true"], timeout=2),
+            seconds=2)
+        assert done.returncode == 0
+    finally:
+        proctrack.end()
+
+
 def test_later_doctor_check_spawns_after_an_earlier_timeout():
     """A timed-out check must not refuse spawns from the next check."""
     from oh_my_grok import cli, proctrack

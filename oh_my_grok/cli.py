@@ -281,7 +281,10 @@ def _doctor_run(deadline: float, fn, *, seconds: float = _DOCTOR_CHECK_SECONDS) 
             proctrack.refuse_thread(thread.ident)
         proctrack.kill_all()
         thread.join(1.0)
-        # The abandoned worker stays refused. The next check uses a new thread.
+        # If the worker exited during cleanup, drop its refusal. A thread id can
+        # be reused by the next check. A worker that is still alive stays refused.
+        if not thread.is_alive() and thread.ident is not None:
+            proctrack.release_thread(thread.ident)
         proctrack.set_deadline(None)
         raise _DoctorCheckTimeout()
     proctrack.set_deadline(None)
