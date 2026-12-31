@@ -1630,6 +1630,23 @@ def _home_files(root: Path) -> dict[str, bytes]:
     return found
 
 
+def test_concurrent_check_keeps_a_live_restore_staging_dir(omg_home):
+    """A real restore's staging directory must survive a concurrent --check sweep."""
+    from oh_my_grok import recover
+
+    staging = recover._make_check_temp("omg-restore-")
+    old = time.time() - 7200
+    os.utime(staging, (old, old))
+    try:
+        recover.sweep_stale_check_temps()
+        assert staging.is_dir()
+    finally:
+        import shutil
+        shutil.rmtree(staging, ignore_errors=True)
+        if staging in recover._CHECK_TEMPS:
+            recover._CHECK_TEMPS.remove(staging)
+
+
 def test_check_sweeps_tmp_copies_left_by_a_dead_owner(omg_home, tmp_path, monkeypatch):
     """A SIGKILL cannot run cleanup, so the next --check removes that owner's temp dirs."""
     from oh_my_grok import recover
