@@ -572,6 +572,7 @@ def test_daemon_start_is_idempotent_and_ensure_recovers_a_stale_pidfile(omg_home
     try:
         recovered = json.loads(_run(["watchdog", "ensure", "--interval", "3600", "--json"]).stdout)
         assert recovered["ok"] is True and recovered["pid"] != 2_100_000_000
+        assert recovered["pid"]
         assert json.loads(watchdog._pid_path(get_paths()).read_text())["pid"] == recovered["pid"]
     finally:
         _run(["watchdog", "stop"])

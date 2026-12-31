@@ -819,7 +819,10 @@ def status(paths: Paths | None = None, *, now: float | None = None) -> dict:
     policy = load_policy(paths.config_dir)
     mode = policy["features"]["watchdog"]
     pid = _read_pid(paths)
-    running = _lock_busy(paths) or bool(pid and _pid_alive(pid) and _is_watchdog_process(pid, paths))
+    live_pid = pid if pid and _pid_alive(pid) and _is_watchdog_process(pid, paths) else None
+    # The lock can be held a moment before the daemon rewrites a stale pidfile.
+    # Report that pid only when it names this live watchdog.
+    running = _lock_busy(paths) or bool(live_pid)
     beat = _read_json(heartbeat_path(paths)) if (paths.state_dir / "watchdog").exists() else None
     age = None
     if beat and isinstance(beat.get("unix"), (int, float)):
@@ -836,8 +839,8 @@ def status(paths: Paths | None = None, *, now: float | None = None) -> dict:
     maintenance = beat.get("maintenance") if isinstance(beat, dict) else None
     if not isinstance(maintenance, dict):
         maintenance = None
-    return {"ok": ok, "detail": detail, "alive": bool(running), "pid": pid if running else None,
-            "stale_pidfile": bool(pid) and not running and not (pid and _pid_alive(pid)),
+    return {"ok": ok, "detail": detail, "alive": bool(running), "pid": live_pid,
+            "stale_pidfile": bool(pid) and live_pid is None and not (pid and _pid_alive(pid)),
             "mode": mode, "heartbeat": beat, "heartbeat_age_seconds": age, "stale": stale,
             "maintenance": maintenance}
 
@@ -848,8 +851,18 @@ def start(interval: float | None = None, paths: Paths | None = None) -> dict:
     paths.ensure()
     clear_stop_intent(paths)
     current = status(paths)
-    if current["alive"]:
+    if current["alive"] and current["pid"]:
         return {"ok": True, "started": False, "already_running": True, "pid": current["pid"]}
+    if current["alive"] and not current["pid"]:
+        # Lock held, pidfile not yet rewritten. Wait for the holder instead of spawning.
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            current = status(paths)
+            if current["pid"]:
+                return {"ok": True, "started": False, "already_running": True, "pid": current["pid"]}
+            if not current["alive"]:
+                break
+            time.sleep(0.05)
     # The daemon keeps OMG_RESTIC_PASSWORD. Children it spawns, other than restic, scrub it.
     proc = _spawn(interval, paths)
     deadline = time.time() + 15
@@ -860,7 +873,7 @@ def start(interval: float | None = None, paths: Paths | None = None) -> dict:
                     "already_running": current["pid"] != proc.pid, "pid": current["pid"]}
         if proc.poll() is not None:
             current = status(paths)
-            if current["alive"]:
+            if current["alive"] and current["pid"]:
                 return {"ok": True, "started": False, "already_running": True, "pid": current["pid"]}
             return {"ok": False, "started": False, "already_running": False, "exit_code": proc.returncode,
                     "error": "watchdog exited before it was ready"}
