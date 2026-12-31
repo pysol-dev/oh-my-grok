@@ -1630,6 +1630,49 @@ def _home_files(root: Path) -> dict[str, bytes]:
     return found
 
 
+def test_check_sigterm_removes_tmp_copies(omg_home, tmp_path, monkeypatch):
+    """SIGTERM during recover --check must not leave omg temp directories in /tmp."""
+    import signal
+    import subprocess
+    import sys
+
+    monkeypatch.setenv("OMG_RESTIC_PASSWORD", PASSWORD)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "config").write_text("{}\n")
+    _policy(repo, features={"backup": "off"})
+    engine = Engine()
+    engine.close()
+    hang = tmp_path / "hang-restic"
+    hang.write_text("#!/usr/bin/env python3\nimport time\ntime.sleep(30)\n")
+    hang.chmod(0o755)
+    env = os.environ.copy()
+    env["OMG_RESTIC_BIN"] = str(hang)
+    env["OMG_RESTIC_PASSWORD"] = PASSWORD
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[2])
+    before = set(Path("/tmp").glob("omg-check-db-*")) | set(Path("/tmp").glob("omg-restore-*")) | set(
+        Path("/tmp").glob("omg-restic-cache-*"))
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "oh_my_grok.recover", "--check"],
+        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    deadline = time.time() + 10
+    created = set()
+    while time.time() < deadline:
+        created = (set(Path("/tmp").glob("omg-check-db-*")) | set(Path("/tmp").glob("omg-restore-*"))
+                   | set(Path("/tmp").glob("omg-restic-cache-*"))) - before
+        if created:
+            break
+        if proc.poll() is not None:
+            break
+        time.sleep(0.05)
+    assert created, "recover --check did not create a /tmp copy before SIGTERM"
+    proc.send_signal(signal.SIGTERM)
+    proc.wait(timeout=10)
+    leftover = (set(Path("/tmp").glob("omg-check-db-*")) | set(Path("/tmp").glob("omg-restore-*"))
+                | set(Path("/tmp").glob("omg-restic-cache-*"))) - before
+    assert leftover == set(), leftover
+
+
 def test_check_does_not_create_sqlite_sidecars(omg_home, tmp_path, monkeypatch):
     monkeypatch.setenv("OMG_RESTIC_PASSWORD", PASSWORD)
     repo = tmp_path / "repo"
