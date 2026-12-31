@@ -364,8 +364,9 @@ def cmd_doctor(args) -> int:
             add("hooks_file_0600", True)
         except OmgError as e:
             add("hooks_file_0600", False, e.message)
+    policy = None
     try:
-        load_policy(paths.config_dir)
+        policy = load_policy(paths.config_dir)
         add("policy_valid", True)
     except OmgError as e:
         add("policy_valid", False, e.message)
@@ -391,8 +392,7 @@ def cmd_doctor(args) -> int:
         from .lsp import runner as lsp_runner
         cfg = lsp_profiles.load(paths.config_dir)
         lsp_info = lsp_runner.tool_status(cfg)
-        pol = load_policy(paths.config_dir)
-        needed = pol["features"].get("lsp", "off") != "off"
+        needed = bool(policy) and policy["features"].get("lsp", "off") != "off"
         add("lsp_config_valid", True, ",".join(sorted(lsp_info)))
         missing = {n: v["missing"] for n, v in lsp_info.items() if not v["present"]}
         if needed:
@@ -426,7 +426,7 @@ def cmd_doctor(args) -> int:
     add(hook["check"], hook["ok"], hook["detail"], status=hook["status"])
     # informational (do not fail doctor): live wiring is the operator's job
     info = {"hooks_configured": hook_status(paths), "lsp_tools": lsp_info,
-            "features_default": load_policy(paths.config_dir)["features"]}
+            "features_default": (policy or {}).get("features", {})}
     if wd is not None:
         info["watchdog"] = {k: wd[k] for k in ("alive", "pid", "mode", "stale", "heartbeat_age_seconds", "detail")}
         info["watchdog"]["stall_check_at"] = _maintenance_at(wd, "stall_check_at")
