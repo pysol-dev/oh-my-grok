@@ -568,6 +568,33 @@ def test_later_doctor_check_spawns_after_an_earlier_timeout():
         proctrack.end()
 
 
+def test_empty_process_group_is_dropped_and_not_signaled_again(monkeypatch):
+    """ESRCH means the group is empty. A dropped record is not signaled again."""
+    from oh_my_grok import proctrack
+
+    proc = subprocess.Popen(["/bin/true"], start_new_session=True)
+    proc.wait(timeout=5)
+    calls = []
+    real_killpg = os.killpg
+
+    def counting(pgid, sig):
+        calls.append((pgid, sig))
+        return real_killpg(pgid, sig)
+
+    monkeypatch.setattr(proctrack.os, "killpg", counting)
+    proctrack.begin()
+    try:
+        proctrack.register(proc)
+        proctrack.kill_all()
+        assert proctrack._children == []
+        first = len(calls)
+        assert first >= 1
+        proctrack.kill_all()
+        assert len(calls) == first
+    finally:
+        proctrack.end()
+
+
 def test_finished_doctor_child_is_unrecorded_before_cleanup():
     """A normally finished child must not stay recorded for a later killpg."""
     from oh_my_grok import proctrack
@@ -674,12 +701,11 @@ def test_proctrack_kills_group_after_direct_child_exits(tmp_path):
     proc = subprocess.Popen(
         ["bash", "-c", f"sleep 30 & echo $! > {str(pidfile)!r}; exit 0"],
         start_new_session=True)
+    proc.wait(timeout=5)
     deadline = time.time() + 2
     while time.time() < deadline and not pidfile.exists():
         time.sleep(0.05)
     grandchild = int(pidfile.read_text())
-    # Do not reap yet. A reaped pid may be reused, so killpg is only safe
-    # while the exited child is still unreaped.
     proctrack.begin()
     try:
         proctrack.register(proc)

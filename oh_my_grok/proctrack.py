@@ -5,6 +5,7 @@ started with ``start_new_session`` would otherwise outlive the doctor process.
 """
 from __future__ import annotations
 
+import errno
 import os
 import signal
 import subprocess
@@ -111,37 +112,45 @@ def kill_recorded() -> None:
     """
     refuse_spawns()
     children = list(_children)
-    for proc, pgid in children:
-        # returncode is set only after reap. An unreaped pid is still reserved.
-        if proc.returncode is not None:
-            continue
+    for _proc, pgid in children:
+        # A reaped leader is still a safe killpg target while the group lives.
+        # ESRCH means the group is already empty.
         try:
             os.killpg(pgid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError, OSError):
+        except (ProcessLookupError, OSError):
             continue
 
 
 def _kill_group(proc: subprocess.Popen[Any], pgid: int | None = None) -> None:
     group = proc.pid if pgid is None else pgid
-    # returncode is set only after the child is reaped. killpg before that, while
-    # the pid is still reserved. After reap the pid may belong to someone else.
-    if proc.returncode is not None:
-        unrecord(proc)
-        return
+    # Linux does not reuse a pid while it is still a live process-group id.
+    # A reaped leader is safe to killpg while any member of that group is alive.
+    # ESRCH means the group is empty, and only then is the record dropped.
     try:
         os.killpg(group, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
+    except ProcessLookupError:
+        unrecord(proc)
+        return
+    except OSError as exc:
+        if exc.errno == errno.ESRCH:
+            unrecord(proc)
+            return
         if proc.returncode is None:
             try:
                 proc.kill()
             except (ProcessLookupError, OSError):
-                unrecord(proc)
                 return
     try:
         proc.wait(timeout=1)
     except subprocess.TimeoutExpired:
         return
-    unrecord(proc)
+    try:
+        os.killpg(group, 0)
+    except ProcessLookupError:
+        unrecord(proc)
+    except OSError as exc:
+        if exc.errno == errno.ESRCH:
+            unrecord(proc)
 
 
 def run(argv: list[str], *, timeout: float, env: dict[str, str] | None = None,
