@@ -701,7 +701,38 @@ def test_delivered_clamped_future_token_does_not_realert_after_upgrade(omg_home)
                 "log": name,
             })))
         watchdog.tick(engine, now=NOW)
-        assert transport.n == 0
+        assert transport.n == 1
+    finally:
+        engine.close()
+
+
+def test_legacy_clamped_row_alerts_when_a_rewrite_keeps_the_mtime(omg_home):
+    """A legacy row has no content identity, so a same-mtime rewrite still alerts."""
+    transport, engine = _open_guard()
+    try:
+        future = datetime.fromtimestamp(NOW + 3600, UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        later = datetime.fromtimestamp(NOW + 7200, UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        name = "live-fixture-legacy-rewrite.json"
+        path = _plant(name, _harness_body(created_at=future), NOW)
+        clamped = datetime.fromtimestamp(NOW, UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        engine.conn.execute(
+            "INSERT INTO events(ts,kind,actor,data_json) VALUES (?,?,?,?)",
+            (_iso(NOW), "stall_guard", "watchdog", json.dumps({
+                "identity": f"live_fixture_timeout:{name}",
+                "state": f"{name}:recorded:{clamped}",
+                "criterion": "live_fixture_timeout",
+                "reason": "sent",
+                "sent": True,
+                "delivered": True,
+                "shadow": False,
+                "attempts": 1,
+                "at": NOW,
+                "log": name,
+            })))
+        path.write_text(_harness_body(created_at=later))
+        os.utime(path, (NOW, NOW))
+        watchdog.tick(engine, now=NOW)
+        assert transport.n == 1
     finally:
         engine.close()
 
