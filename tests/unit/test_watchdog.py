@@ -568,6 +568,20 @@ def test_later_doctor_check_spawns_after_an_earlier_timeout():
         proctrack.end()
 
 
+def test_finished_doctor_child_is_unrecorded_before_cleanup():
+    """A normally finished child must not stay recorded for a later killpg."""
+    from oh_my_grok import proctrack
+
+    proctrack.begin()
+    try:
+        done = proctrack.run(["/bin/true"], timeout=2)
+        assert done.returncode == 0
+        assert proctrack._children == []
+        proctrack.kill_all()
+    finally:
+        proctrack.end()
+
+
 def test_signal_kill_sees_groups_until_timeout_cleanup_finishes(monkeypatch):
     """A signal during kill_all must still see the groups being killed."""
     from oh_my_grok import proctrack
@@ -660,16 +674,15 @@ def test_proctrack_kills_group_after_direct_child_exits(tmp_path):
     proc = subprocess.Popen(
         ["bash", "-c", f"sleep 30 & echo $! > {str(pidfile)!r}; exit 0"],
         start_new_session=True)
-    proc.wait(timeout=5)
     deadline = time.time() + 2
     while time.time() < deadline and not pidfile.exists():
         time.sleep(0.05)
     grandchild = int(pidfile.read_text())
+    # Do not reap yet. A reaped pid may be reused, so killpg is only safe
+    # while the exited child is still unreaped.
     proctrack.begin()
     try:
         proctrack.register(proc)
-        # register records proc.pid as the pgid. The child has exited, but the
-        # group id was the pid assigned at spawn.
         proctrack.kill_all()
     finally:
         proctrack.end()

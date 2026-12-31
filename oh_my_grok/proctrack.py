@@ -81,6 +81,12 @@ def register(proc: subprocess.Popen[Any]) -> None:
         _children.append((proc, proc.pid))
 
 
+def unrecord(proc: subprocess.Popen[Any]) -> None:
+    """Drop a child that finished and was reaped, so its pid cannot be killed later."""
+    with _lock:
+        _children[:] = [item for item in _children if item[0] is not proc]
+
+
 def kill_all() -> None:
     with _lock:
         children = list(_children)
@@ -106,23 +112,36 @@ def kill_recorded() -> None:
     refuse_spawns()
     children = list(_children)
     for proc, pgid in children:
-        _kill_group(proc, pgid)
+        # returncode is set only after reap. An unreaped pid is still reserved.
+        if proc.returncode is not None:
+            continue
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            continue
 
 
 def _kill_group(proc: subprocess.Popen[Any], pgid: int | None = None) -> None:
     group = proc.pid if pgid is None else pgid
+    # returncode is set only after the child is reaped. killpg before that, while
+    # the pid is still reserved. After reap the pid may belong to someone else.
+    if proc.returncode is not None:
+        unrecord(proc)
+        return
     try:
         os.killpg(group, signal.SIGKILL)
     except (ProcessLookupError, PermissionError, OSError):
-        if proc.poll() is None:
+        if proc.returncode is None:
             try:
                 proc.kill()
             except (ProcessLookupError, OSError):
+                unrecord(proc)
                 return
     try:
         proc.wait(timeout=1)
     except subprocess.TimeoutExpired:
         return
+    unrecord(proc)
 
 
 def run(argv: list[str], *, timeout: float, env: dict[str, str] | None = None,
@@ -143,6 +162,7 @@ def run(argv: list[str], *, timeout: float, env: dict[str, str] | None = None,
         _kill_group(proc)
         stdout, stderr = proc.communicate(timeout=1)
         raise
+    unrecord(proc)
     return subprocess.CompletedProcess(argv, proc.returncode or 0, stdout, stderr)
 
 

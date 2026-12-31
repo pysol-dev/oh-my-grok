@@ -698,6 +698,7 @@ def _stream(argv: list[str], env: dict[str, str], timeout: float) -> CommandResu
             break
     stderr = err.decode("utf-8", "replace")
     stdout = out.decode("utf-8", "replace")
+    proctrack.unrecord(proc)
     return CommandResult(returncode=proc.returncode if proc.returncode is not None else -9,
                          stdout=stdout, stderr=stderr, efbig=efbig or _is_efbig(stderr),
                          einval=_is_einval(stderr), locked=proc.returncode == 11, timed_out=timed_out)
