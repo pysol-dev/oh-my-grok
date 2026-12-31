@@ -17,7 +17,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import TypedDict
+from typing import Any, TypedDict
 
 from . import __version__, db, sandbox
 from .config import TEMPLATE_MARKERS, load_policy, load_verifier_profiles
@@ -185,10 +185,6 @@ def _segment_boot_ensure_mode(words: list[str]) -> str | None:
     return None
 
 
-def _segment_invokes_boot_ensure(words: list[str]) -> bool:
-    return _segment_boot_ensure_mode(words) is not None
-
-
 def _line_boot_ensure_mode(line: str) -> str | None:
     tokens = _shell_tokens(_shell_code(line))
     segment: list[str] = []
@@ -204,10 +200,6 @@ def _line_boot_ensure_mode(line: str) -> str | None:
             continue
         segment.append(token)
     return found
-
-
-def _line_invokes_boot_ensure(line: str) -> bool:
-    return _line_boot_ensure_mode(line) is not None
 
 
 def boot_hook_status(home: Path | None = None) -> BootHookStatus:
@@ -261,13 +253,13 @@ class _DoctorCheckTimeout(Exception):
     """One doctor check exceeded its per-check or remaining budget."""
 
 
-def _doctor_run(deadline: float, fn, *, seconds: float = _DOCTOR_CHECK_SECONDS):
+def _doctor_run(deadline: float, fn, *, seconds: float = _DOCTOR_CHECK_SECONDS) -> Any:
     """Run ``fn`` with a per-check timeout. Raises ``_DoctorCheckTimeout`` when it overruns."""
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise _DoctorCheckTimeout()
     limit = min(float(seconds), remaining)
-    box: dict = {}
+    box: dict[str, Any] = {}
 
     def worker():
         try:
@@ -280,8 +272,9 @@ def _doctor_run(deadline: float, fn, *, seconds: float = _DOCTOR_CHECK_SECONDS):
     thread.join(limit)
     if thread.is_alive():
         raise _DoctorCheckTimeout()
-    if "error" in box:
-        raise box["error"]
+    err = box.get("error")
+    if isinstance(err, BaseException):
+        raise err
     return box.get("value")
 
 

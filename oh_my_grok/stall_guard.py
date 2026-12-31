@@ -372,7 +372,7 @@ def _one_log(path: Path, *, root: Path, now: float, window: float) -> dict | Non
     # only when that mtime is trustworthy after a restore.
     recorded = _recorded_clock(name, _read_clock_text(resolved), now=now)
     if recorded is None:
-        if _mtime_untrusted(resolved, st, root):
+        if _mtime_untrusted(st, root):
             return None
         if now - st.st_mtime > window:
             return None
@@ -463,7 +463,7 @@ def _clamp_clock(parsed: datetime, now: float) -> datetime:
     return parsed
 
 
-def _mtime_untrusted(path: Path, st: os.stat_result, logs_root: Path) -> bool:
+def _mtime_untrusted(st: os.stat_result, logs_root: Path) -> bool:
     """True when mtime alone must not raise an alert.
 
     After a restore, copied logs receive a fresh mtime. ``state/restore.marker`` records that
@@ -535,15 +535,6 @@ def _parse_clock(value: object) -> datetime | None:
 
 def _clock_token(parsed: datetime) -> str:
     return parsed.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-
-
-def _read_prefix(path: Path, limit: int = _STAMP_BYTES) -> str | None:
-    try:
-        with path.open("rb") as handle:
-            blob = handle.read(limit)
-    except OSError:
-        return None
-    return blob.decode("utf-8", "replace")
 
 
 def _read_clock_text(path: Path, limit: int = _STAMP_BYTES) -> str | None:
