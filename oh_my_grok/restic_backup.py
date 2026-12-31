@@ -660,7 +660,8 @@ def _stream(argv: list[str], env: dict[str, str], timeout: float) -> CommandResu
     proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, start_new_session=True)
     proctrack.register(proc)
     if proctrack.expired():
-        proctrack.kill_recorded()
+        # Kill only this child. refuse_spawns() is reserved for the signal handler.
+        proctrack.kill_one(proc)
         return CommandResult(returncode=-9, stdout="", stderr="doctor check deadline passed",
                              efbig=False, einval=False, locked=False, timed_out=True)
     assert proc.stdout is not None and proc.stderr is not None

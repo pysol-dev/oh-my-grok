@@ -92,19 +92,21 @@ def kill_all() -> None:
                 _children.remove(item)
 
 
-def kill_recorded() -> None:
-    """Refuse new spawns, then kill tracked groups without taking the tracking lock.
+def kill_one(proc: subprocess.Popen[Any]) -> None:
+    """Kill one child's process group without refusing later doctor checks."""
+    _kill_group(proc, proc.pid)
 
-    A signal handler can run while the main thread holds ``_lock``. The refuse
-    flag is set first so a worker woken by the kill cannot start another child.
+
+def kill_recorded() -> None:
+    """Signal-handler path: refuse further spawns, then kill tracked groups.
+
+    This does not take the tracking lock. ``refuse_spawns`` is only for process
+    exit. A timed-out check kills its own child with ``kill_one``.
     """
     refuse_spawns()
     children = list(_children)
-    for _proc, pgid in children:
-        try:
-            os.killpg(pgid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError, OSError):
-            continue
+    for proc, pgid in children:
+        _kill_group(proc, pgid)
 
 
 def _kill_group(proc: subprocess.Popen[Any], pgid: int | None = None) -> None:

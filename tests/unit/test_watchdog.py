@@ -486,6 +486,53 @@ def test_refusal_is_cleared_when_the_timed_out_worker_exits_before_refuse(monkey
         proctrack.end()
 
 
+def test_abandoned_worker_post_spawn_kill_does_not_refuse_later_checks(monkeypatch):
+    """A timed-out worker that spawns late must not refuse the rest of doctor."""
+    from oh_my_grok import cli, proctrack, restic_backup
+
+    hold = threading.Event()
+    entered = threading.Event()
+    real_popen = restic_backup.subprocess.Popen
+    delayed = {"done": False}
+
+    def gated_popen(*args, **kwargs):
+        if not delayed["done"]:
+            delayed["done"] = True
+            entered.set()
+            hold.wait(3)
+        return real_popen(*args, **kwargs)
+
+    monkeypatch.setattr(restic_backup.subprocess, "Popen", gated_popen)
+    proctrack.begin()
+    try:
+        def late_spawn():
+            restic_backup._stream(["/bin/sleep", "30"], os.environ.copy(), 5)
+
+        try:
+            cli._doctor_run(time.monotonic() + 5, late_spawn, seconds=0.2)
+        except cli._DoctorCheckTimeout:
+            pass
+        else:
+            raise AssertionError("first check should have timed out")
+        assert entered.wait(2)
+        spawned = cli._doctor_run(
+            time.monotonic() + 5,
+            lambda: proctrack.run(["/bin/true"], timeout=2),
+            seconds=2)
+        assert spawned.returncode == 0
+        hold.set()
+        time.sleep(0.3)
+        later = cli._doctor_run(
+            time.monotonic() + 5,
+            lambda: proctrack.run(["/bin/true"], timeout=2),
+            seconds=2)
+        assert later.returncode == 0
+        assert proctrack._refuse is False
+    finally:
+        hold.set()
+        proctrack.end()
+
+
 def test_later_doctor_check_spawns_after_an_earlier_timeout():
     """A timed-out check must not refuse spawns from the next check."""
     from oh_my_grok import cli, proctrack
