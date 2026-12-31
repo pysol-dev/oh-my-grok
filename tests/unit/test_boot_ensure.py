@@ -98,6 +98,37 @@ def _fake_checkout(tmp_path: Path, *, bootstrap_sleep: float = 0.0, venv: str = 
     return checkout
 
 
+def test_detach_ignores_env_and_setsid_from_the_caller_path(omg_home, tmp_path):
+    """Inherited PATH must not supply env or setsid; those come from the safe PATH."""
+    checkout = _fake_checkout(tmp_path, venv="ok")
+    stub = tmp_path / "hostile-bin"
+    stub.mkdir()
+    marker = tmp_path / "hostile-invoked"
+    for name in ("env", "setsid"):
+        fake = stub / name
+        fake.write_text(
+            "#!/usr/bin/env bash\n"
+            f"printf '%s\\n' {name!r} >> {str(marker)!r}\n"
+            "exit 1\n"
+        )
+        fake.chmod(0o755)
+    env = os.environ.copy()
+    env["OMG_HOME"] = str(omg_home)
+    env["PATH"] = str(stub) + os.pathsep + env.get("PATH", "")
+    env.pop("OMG_BOOT_ENSURE_FOREGROUND", None)
+    env.pop("OMG_BOOT_ENSURE_WORKER", None)
+    result = subprocess.run(
+        [str(checkout / "scripts" / "boot-ensure.sh")],
+        capture_output=True, text=True, env=env, timeout=10, check=False)
+    assert result.returncode == 0
+    assert result.stdout == "" and result.stderr == ""
+    _wait_log(omg_home, "boot-ensure done", timeout=10)
+    assert not marker.exists()
+    text = (checkout / "scripts" / "boot-ensure.sh").read_text()
+    assert "/usr/bin/setsid" in text or "_boot_ensure_setsid" in text
+    assert "command -v setsid" not in text
+
+
 def test_parent_returns_immediately_and_prints_nothing(omg_home, tmp_path):
     checkout = _fake_checkout(tmp_path, bootstrap_sleep=2.0, venv="missing")
     started = time.time()

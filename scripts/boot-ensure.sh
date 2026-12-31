@@ -27,6 +27,21 @@ set -u
 
 _boot_ensure_self="$(/usr/bin/readlink -f "${BASH_SOURCE[0]}")"
 _boot_ensure_root="$(cd "${_boot_ensure_self%/*}/.." 2>/dev/null && pwd)" || _boot_ensure_root=""
+# Look up env and setsid on a fixed safe PATH so a caller PATH cannot substitute them.
+_boot_ensure_safe_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+_boot_ensure_on_safe_path() {
+  local name="$1" dir
+  local IFS=:
+  for dir in $_boot_ensure_safe_path; do
+    if [ -x "$dir/$name" ] && [ ! -d "$dir/$name" ]; then
+      printf '%s\n' "$dir/$name"
+      return 0
+    fi
+  done
+  return 1
+}
+_boot_ensure_env="$(_boot_ensure_on_safe_path env || true)"
+_boot_ensure_setsid="$(_boot_ensure_on_safe_path setsid || true)"
 # Shell startup may leave cwd in an untrusted checkout. Keep imports on the trusted tree.
 # Do not forward the caller's PYTHONPATH or PYTHONHOME into later Python or bootstrap processes.
 unset PYTHONPATH PYTHONHOME
@@ -148,14 +163,14 @@ _boot_ensure_worker() {
       local boot_out boot_rc
       boot_out="$(mktemp "${TMPDIR:-/tmp}/omg-boot-ensure.XXXXXX")" || boot_out=""
       if [ -n "$boot_out" ]; then
-        env -u PYTHONPATH -u PYTHONHOME \
+        "$_boot_ensure_env" -u PYTHONPATH -u PYTHONHOME \
           -u OMG_RESTIC_PASSWORD -u RESTIC_PASSWORD -u RESTIC_PASSWORD_FILE -u RESTIC_PASSWORD_COMMAND \
           "$_boot_ensure_root/scripts/bootstrap.sh" >"$boot_out" 2>&1
         boot_rc=$?
         _boot_ensure_redact <"$boot_out" >> "$log" 2>/dev/null || true
         rm -f "$boot_out"
       else
-        env -u PYTHONPATH -u PYTHONHOME \
+        "$_boot_ensure_env" -u PYTHONPATH -u PYTHONHOME \
           -u OMG_RESTIC_PASSWORD -u RESTIC_PASSWORD -u RESTIC_PASSWORD_FILE -u RESTIC_PASSWORD_COMMAND \
           "$_boot_ensure_root/scripts/bootstrap.sh" >/dev/null 2>&1
         boot_rc=$?
@@ -194,10 +209,15 @@ _boot_ensure_main() {
     return 0
   fi
   # Detach before any venv, bootstrap, or watchdog work so shell startup stays fast.
-  if command -v setsid >/dev/null 2>&1; then
-    env -u PYTHONPATH -u PYTHONHOME OMG_BOOT_ENSURE_WORKER=1 setsid "$_boot_ensure_self" </dev/null >/dev/null 2>&1 &
+  if [ -z "$_boot_ensure_env" ]; then
+    return 0
+  fi
+  if [ -n "$_boot_ensure_setsid" ]; then
+    "$_boot_ensure_env" -u PYTHONPATH -u PYTHONHOME OMG_BOOT_ENSURE_WORKER=1 \
+      "$_boot_ensure_setsid" "$_boot_ensure_self" </dev/null >/dev/null 2>&1 &
   else
-    env -u PYTHONPATH -u PYTHONHOME OMG_BOOT_ENSURE_WORKER=1 "$_boot_ensure_self" </dev/null >/dev/null 2>&1 &
+    "$_boot_ensure_env" -u PYTHONPATH -u PYTHONHOME OMG_BOOT_ENSURE_WORKER=1 \
+      "$_boot_ensure_self" </dev/null >/dev/null 2>&1 &
   fi
   return 0
 }
