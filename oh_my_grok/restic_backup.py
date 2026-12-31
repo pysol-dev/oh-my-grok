@@ -653,7 +653,9 @@ def _read_some(pipe, buf: bytearray, *, limit: int | None) -> bool:
 
 
 def _stream(argv: list[str], env: dict[str, str], timeout: float) -> CommandResult:
+    from . import proctrack
     proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, start_new_session=True)
+    proctrack.register(proc)
     assert proc.stdout is not None and proc.stderr is not None
     os.set_blocking(proc.stdout.fileno(), False)
     os.set_blocking(proc.stderr.fileno(), False)
@@ -1199,9 +1201,14 @@ def _check(name: str, ok: bool, detail: str, status: str | None = None) -> dict[
 
 
 def _restic_version(binary: Path) -> str:
+    from . import proctrack
     try:
-        cp = subprocess.run([str(binary), "version"], capture_output=True, text=True, timeout=15, check=False,
-                            env=scrubbed_environ())
+        if proctrack.active():
+            cp = proctrack.run([str(binary), "version"], timeout=proctrack.remaining(15, None),
+                               env=scrubbed_environ())
+        else:
+            cp = subprocess.run([str(binary), "version"], capture_output=True, text=True, timeout=15, check=False,
+                                env=scrubbed_environ())
     except (OSError, subprocess.TimeoutExpired):
         return ""
     return (cp.stdout or "") + (cp.stderr or "")

@@ -271,6 +271,9 @@ def _doctor_run(deadline: float, fn, *, seconds: float = _DOCTOR_CHECK_SECONDS) 
     thread.start()
     thread.join(limit)
     if thread.is_alive():
+        from . import proctrack
+        proctrack.kill_all()
+        thread.join(1.0)
         raise _DoctorCheckTimeout()
     err = box.get("error")
     if isinstance(err, BaseException):
@@ -279,9 +282,11 @@ def _doctor_run(deadline: float, fn, *, seconds: float = _DOCTOR_CHECK_SECONDS) 
 
 
 def cmd_doctor(args) -> int:
+    from . import proctrack
     paths = get_paths()
     checks = []
     deadline = time.monotonic() + _DOCTOR_BUDGET_SECONDS
+    proctrack.begin()
 
     def add(name, ok, detail="", status=None):
         if status is None:
@@ -465,8 +470,11 @@ def cmd_doctor(args) -> int:
     lines.append("hooks configured: " + ", ".join(f"{r}={v}" for r, v in info["hooks_configured"].items()))
     lines.append(data["live_status"])
     lines.append("doctor: " + ("OK" if ok else "PROBLEMS FOUND"))
-    _out(args, data, "\n".join(lines))
-    return EXIT_OK if ok else EXIT_DOCTOR
+    try:
+        _out(args, data, "\n".join(lines))
+        return EXIT_OK if ok else EXIT_DOCTOR
+    finally:
+        proctrack.end()
 
 
 def cmd_migrate(args) -> int:

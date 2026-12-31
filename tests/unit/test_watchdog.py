@@ -452,6 +452,55 @@ def test_status_reports_alive_until_the_heartbeat_is_stale(omg_home):
         lock.release()
 
 
+def test_doctor_timeout_kills_a_hanging_child(omg_home, tmp_path, monkeypatch):
+    """A timed-out doctor check must not leave its subprocess running."""
+    from oh_my_grok import cli
+
+    migrated = _run(["migrate"])
+    assert migrated.returncode == 0, migrated.stderr
+    pidfile = tmp_path / "hang.pid"
+    hang = tmp_path / "hang-restic"
+    hang.write_text(
+        "#!/usr/bin/env python3\n"
+        "import os, time\n"
+        f"open({str(pidfile)!r}, 'w').write(str(os.getpid()))\n"
+        "time.sleep(30)\n"
+    )
+    hang.chmod(0o755)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    policy = Path(os.environ["OMG_CONFIG_DIR"]) / "policy.json"
+    data = json.loads(policy.read_text())
+    data["features"] = {"backup": "on"}
+    data["backup_repo"] = str(repo)
+    policy.write_text(json.dumps(data))
+    monkeypatch.setenv("OMG_RESTIC_BIN", str(hang))
+    real_run = cli._doctor_run
+
+    def _short(deadline, fn, *, seconds=cli._DOCTOR_CHECK_SECONDS):
+        return real_run(deadline, fn, seconds=min(float(seconds), 0.4))
+
+    monkeypatch.setattr(cli, "_doctor_run", _short)
+    args = type("Args", (), {"json": True})()
+    cli.cmd_doctor(args)
+    deadline = time.time() + 3
+    child = None
+    while time.time() < deadline and not pidfile.exists():
+        time.sleep(0.05)
+    assert pidfile.exists(), "hanging restic did not start"
+    child = int(pidfile.read_text())
+    alive = True
+    deadline = time.time() + 3
+    while time.time() < deadline:
+        try:
+            os.kill(child, 0)
+        except OSError:
+            alive = False
+            break
+        time.sleep(0.05)
+    assert alive is False
+
+
 def test_doctor_times_out_a_slow_check_as_warn(omg_home, monkeypatch, capsys):
     """A hung check must not consume the 90s doctor subprocess budget."""
     from oh_my_grok import cli, sandbox
