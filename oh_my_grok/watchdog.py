@@ -746,9 +746,14 @@ def _serve_lock(paths: Paths) -> tuple[InstanceLock | None, dict | None]:
             if stop_intended(paths):
                 return None, {"ok": True, "already_running": False, "stopped": True, "pid": None, "ticks": 0}
         lock = InstanceLock(paths)
-        # Retry briefly: a concurrent status probe must not make a starting daemon
-        # believe another instance already holds the lock.
-        if not lock.acquire(retry_seconds=2.0):
+        # A live holder means this process lost. Exit immediately instead of
+        # retrying for seconds. Retry only while the lock looks busy but no live
+        # watchdog pid is visible yet, which is the short status-probe race.
+        holder = _read_pid(paths)
+        if holder and _pid_alive(holder) and _is_watchdog_process(holder, paths):
+            log.warning("watchdog already running pid=%s", holder)
+            return None, {"ok": True, "already_running": True, "pid": holder, "ticks": 0}
+        if not lock.acquire(retry_seconds=0.4):
             pid = _read_pid(paths)
             log.warning("watchdog already running pid=%s", pid)
             return None, {"ok": True, "already_running": True, "pid": pid, "ticks": 0}

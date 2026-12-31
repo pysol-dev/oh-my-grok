@@ -566,6 +566,21 @@ def test_doctor_reports_off_stale_and_alive(omg_home):
     assert watchdog.status(paths)["alive"] is False
 
 
+def test_losing_daemon_exits_promptly_when_another_holder_owns_the_lock(omg_home):
+    paths = get_paths()
+    paths.ensure()
+    lock = watchdog.InstanceLock(paths)
+    assert lock.acquire()
+    try:
+        started = time.time()
+        held, early = watchdog._serve_lock(paths)
+        elapsed = time.time() - started
+        assert held is None and early is not None and early["already_running"] is True
+        assert elapsed < 1.0, elapsed
+    finally:
+        lock.release()
+
+
 def test_lock_probe_does_not_block_a_starting_daemon(omg_home):
     """Polling _lock_busy must not steal the instance lock from a daemon acquire."""
     paths = get_paths()
