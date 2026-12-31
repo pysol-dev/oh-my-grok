@@ -1630,6 +1630,31 @@ def _home_files(root: Path) -> dict[str, bytes]:
     return found
 
 
+def test_check_sweeps_tmp_copies_left_by_a_dead_owner(omg_home, tmp_path, monkeypatch):
+    """A SIGKILL cannot run cleanup, so the next --check removes that owner's temp dirs."""
+    from oh_my_grok import recover
+
+    dead = tmp_path / "dead-owner"
+    # PID 2**22 is above pid_max on this host only if pid_max is smaller; use a guaranteed-dead pid.
+    stale = Path("/tmp") / "omg-check-db-999999991-stale"
+    if stale.exists():
+        import shutil
+        shutil.rmtree(stale)
+    stale.mkdir()
+    (stale / "marker").write_text("left by kill\n")
+    recover.sweep_stale_check_temps()
+    assert not stale.exists()
+    live = Path("/tmp") / f"omg-check-db-{os.getpid()}-live"
+    live.mkdir()
+    try:
+        recover.sweep_stale_check_temps()
+        assert live.is_dir()
+    finally:
+        import shutil
+        shutil.rmtree(live, ignore_errors=True)
+    del dead
+
+
 def test_check_sigterm_removes_tmp_copies(omg_home, tmp_path, monkeypatch):
     """SIGTERM during recover --check must not leave omg temp directories in /tmp."""
     import signal

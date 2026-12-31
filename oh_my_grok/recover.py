@@ -91,8 +91,48 @@ def _on_check_signal(signum, _frame) -> None:
     os.kill(os.getpid(), signum)
 
 
+def _check_temp_pid(name: str) -> int | None:
+    # omg-check-db-<pid>-<random>
+    parts = name.split("-")
+    for part in parts:
+        if part.isdigit():
+            return int(part)
+    return None
+
+
+def _pid_is_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def sweep_stale_check_temps() -> None:
+    """Remove --check temp dirs whose owner process is gone, including after SIGKILL."""
+    prefixes = ("omg-check-db-", "omg-restore-", "omg-restic-cache-")
+    try:
+        entries = list(Path("/tmp").iterdir())
+    except OSError:
+        return
+    for path in entries:
+        if not path.name.startswith(prefixes):
+            continue
+        try:
+            if path.is_symlink() or not path.is_dir():
+                continue
+            if path.stat().st_uid != os.getuid():
+                continue
+        except OSError:
+            continue
+        pid = _check_temp_pid(path.name)
+        if pid is None or _pid_is_alive(pid):
+            continue
+        shutil.rmtree(path, ignore_errors=True)
+
+
 def _make_check_temp(prefix: str) -> Path:
-    path = Path(tempfile.mkdtemp(prefix=prefix, dir="/tmp"))
+    path = Path(tempfile.mkdtemp(prefix=f"{prefix}{os.getpid()}-", dir="/tmp"))
     _CHECK_TEMPS.append(path)
     return path
 
@@ -492,6 +532,8 @@ def _run_recover(paths: Paths, conn: sqlite3.Connection | None, *, check: bool, 
         print("backup_repo is empty", file=sys.stderr)
         return EXIT_USAGE
     timeout = _timeout(policy)
+    if check:
+        sweep_stale_check_temps()
     # --check must not create state/backup/operation.lock or any other file in the home.
     guard = _check_temp_guard() if check else contextlib.nullcontext()
     cache_dir = None
