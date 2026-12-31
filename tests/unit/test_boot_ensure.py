@@ -960,6 +960,39 @@ def test_bootstrap_uses_an_explicit_interpreter_from_the_original_path(tmp_path)
     assert marker.is_file() and "used" in marker.read_text()
 
 
+def test_bootstrap_rejects_a_bad_explicit_interpreter(tmp_path):
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    shutil.copy(ROOT / "scripts" / "bootstrap.sh", repo / "scripts" / "bootstrap.sh")
+    env = os.environ.copy()
+    env["OMG_BOOTSTRAP_PYTHON"] = str(tmp_path / "missing-python")
+    result = subprocess.run(
+        [str(repo / "scripts" / "bootstrap.sh"), "--check", "--no-tools"],
+        capture_output=True, text=True, timeout=30, check=False, env=env)
+    assert result.returncode == 8
+    assert "OMG_BOOTSTRAP_PYTHON" in result.stderr
+    assert "missing-python" in result.stderr
+
+
+def test_bootstrap_resolves_a_relative_explicit_interpreter(tmp_path):
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    shutil.copy(ROOT / "scripts" / "bootstrap.sh", repo / "scripts" / "bootstrap.sh")
+    shutil.copy(ROOT / "scripts" / "runtime_venv_health.py", repo / "scripts" / "runtime_venv_health.py")
+    shutil.copy(ROOT / "requirements.lock", repo / "requirements.lock")
+    shutil.copytree(ROOT / "oh_my_grok", repo / "oh_my_grok", ignore=shutil.ignore_patterns("__pycache__"))
+    marker = tmp_path / "relative.used"
+    bindir = tmp_path / "rel-bin"
+    _wrapper_python(bindir, marker, "python3")
+    env = os.environ.copy()
+    env["OMG_BOOTSTRAP_PYTHON"] = "rel-bin/python3"
+    result = subprocess.run(
+        [str(repo / "scripts" / "bootstrap.sh"), "--check", "--no-tools"],
+        capture_output=True, text=True, timeout=60, check=False, env=env, cwd=str(tmp_path))
+    assert result.returncode in (0, 8), result.stderr
+    assert marker.is_file() and "used" in marker.read_text()
+
+
 def test_bootstrap_falls_back_to_python3_from_the_original_path(tmp_path):
     """When the fixed PATH has no python3, use the absolute python3 from the caller PATH."""
     repo = tmp_path / "repo"

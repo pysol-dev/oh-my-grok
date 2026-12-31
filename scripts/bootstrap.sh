@@ -11,6 +11,8 @@ _omg_abs_exe() {
   case "$candidate" in
     /*) ;;
     */*)
+      # Resolve a relative path against the caller cwd. A bare command name has
+      # no slash and is looked up on PATH instead of passed through dirname.
       resolved="$(cd "$(dirname "$candidate")" 2>/dev/null && pwd)/$(basename "$candidate")"
       candidate="$resolved"
       ;;
@@ -46,6 +48,10 @@ _OMG_EXPLICIT_PY=""
 _omg_explicit="${OMG_BOOTSTRAP_PYTHON:-${OMO_BOOTSTRAP_PYTHON:-}}"
 if [ -n "$_omg_explicit" ]; then
   _OMG_EXPLICIT_PY="$(_omg_which_on_path "$_omg_explicit" "$_OMG_ORIG_PATH" || true)"
+  if [ -z "$_OMG_EXPLICIT_PY" ]; then
+    echo "OMG_BOOTSTRAP_PYTHON is set but is not an executable interpreter: $_omg_explicit" >&2
+    exit 8
+  fi
 fi
 _OMG_ORIG_PYTHON3="$(_omg_which_on_path python3 "$_OMG_ORIG_PATH" || true)"
 
@@ -108,9 +114,16 @@ bad() { printf 'MISSING: %s\n' "$*" >&2; problems=$((problems + 1)); }
 
 pick_python() {
   local c resolved
-  # Explicit interpreter (already absolute), then names on the fixed PATH, then
-  # the python3 that the original PATH resolved before it was replaced.
-  for c in "$_OMG_EXPLICIT_PY" python3.13 python3.12 python3 "$_OMG_ORIG_PYTHON3"; do
+  # An explicit interpreter is required to work. Do not fall back from a bad one.
+  if [ -n "$_OMG_EXPLICIT_PY" ]; then
+    if "$_OMG_EXPLICIT_PY" -P -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)' 2>/dev/null; then
+      printf '%s\n' "$_OMG_EXPLICIT_PY"
+      return 0
+    fi
+    echo "OMG_BOOTSTRAP_PYTHON is not Python >= 3.12: $_OMG_EXPLICIT_PY" >&2
+    return 1
+  fi
+  for c in python3.13 python3.12 python3 "$_OMG_ORIG_PYTHON3"; do
     [ -n "$c" ] || continue
     if [ -x "$c" ] && [ ! -d "$c" ]; then
       resolved="$c"
