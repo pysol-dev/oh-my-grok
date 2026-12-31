@@ -1458,6 +1458,19 @@ def test_cache_password_is_not_an_argument_and_a_built_value_exits_17(omg_home, 
     assert exc.value.exit_code != 12
 
 
+def test_backup_run_without_a_repo_does_not_create_the_operation_lock(omg_home, monkeypatch):
+    monkeypatch.setenv("OMG_RESTIC_PASSWORD", PASSWORD)
+    _policy(None, features={"backup": "on"})
+    engine = Engine()
+    try:
+        with pytest.raises(BackupFailed) as exc:
+            restic_backup.run_backup(engine.conn, engine.paths, force=True)
+        assert exc.value.reason == "repo_unset"
+    finally:
+        engine.close()
+    assert not (get_paths().state_dir / "backup" / "operation.lock").exists()
+
+
 def test_backup_off_does_not_create_the_operation_lock(omg_home, tmp_path, monkeypatch):
     monkeypatch.setenv("OMG_RESTIC_PASSWORD", PASSWORD)
     _policy(None, features={"backup": "off"})

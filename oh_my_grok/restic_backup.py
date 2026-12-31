@@ -258,16 +258,21 @@ def reap_stale_staging(paths: Paths) -> bool:
     home, never on the agent store.
     """
     directory = paths.state_dir / "backup"
-    directory.mkdir(parents=True, exist_ok=True)
-    os.chmod(directory, 0o700)
-    fd = os.open(directory / "operation.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    lock_path = directory / "operation.lock"
+    root = staging_root(paths)
+    # Do not create the lock file unless a backup operation is already using it.
+    if not lock_path.exists():
+        if not _private_staging(root):
+            return False
+        shutil.rmtree(root)
+        return True
+    fd = os.open(lock_path, os.O_RDWR)
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return False
         try:
-            root = staging_root(paths)
             if not _private_staging(root):
                 return False
             shutil.rmtree(root)
@@ -835,8 +840,9 @@ def init_repo(paths: Paths, *, runner: Runner | None = None) -> dict[str, Any]:
 
 def run_backup(conn: sqlite3.Connection, paths: Paths, *, force: bool = False, now: float | None = None,
                runner: Runner | None = None) -> dict[str, Any]:
-    reap_stale_staging(paths)
     policy = _policy(paths)
+    repo = _require_repo(policy)
+    reap_stale_staging(paths)
     moment = time.time() if now is None else now
     status = load_status(paths)
     gen_now = current_generation(conn)
@@ -847,7 +853,6 @@ def run_backup(conn: sqlite3.Connection, paths: Paths, *, force: bool = False, n
         return {"ok": True, "skipped": True, "reason": "schedule"}
     if not force and _efbig_backoff(status, moment, policy):
         return {"ok": True, "skipped": True, "reason": "efbig"}
-    repo = _require_repo(policy)
     password = _password_for(conn, paths, now=moment)
     timeout = _timeout(policy)
     with operation_lock(conn, paths) as held:
