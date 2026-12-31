@@ -188,7 +188,11 @@ rebuild_venv() {
   mv -T "$ROOT/.venv.switch" "$ROOT/.venv"
   bootstrap_pause after-swap
   if ! runtime_deps_ok; then
-    if [ -n "$previous" ] && [ -d "$previous" ]; then
+    # A real-dir migration resolves previous to .venv itself. Restoring that path
+    # would make .venv a symlink to itself, so use the aside copy instead.
+    if [ -n "$previous" ] && [ -d "$previous" ] \
+        && [ "$previous" != "$ROOT/.venv" ] \
+        && [ "$previous" != "$(/usr/bin/readlink -f "$ROOT/.venv" 2>/dev/null || true)" ]; then
       ln -s "$previous" "$ROOT/.venv.switch"
       mv -T "$ROOT/.venv.switch" "$ROOT/.venv"
     elif [ -d "$ROOT/.venv.bootstrap-aside" ]; then

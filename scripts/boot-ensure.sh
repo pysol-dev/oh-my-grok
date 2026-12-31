@@ -1,4 +1,15 @@
 #!/bin/bash
+# Bash only. Execute this script, as the documented hook line does.
+# Do not source it from sh or dash.
+if [ -z "${BASH_VERSION:-}" ]; then
+  case $0 in
+    -*|sh|dash|*/sh|*/dash) return 0 2>/dev/null || exit 0 ;;
+  esac
+  if [ -x /bin/bash ]; then
+    exec /bin/bash "$0" "$@"
+  fi
+  exit 0
+fi
 # Sourcing must not change the caller's shell. Re-exec as a child and return.
 if [ "${BASH_SOURCE[0]:-}" != "$0" ]; then
   /bin/bash "$(/usr/bin/readlink -f "${BASH_SOURCE[0]}")" >/dev/null 2>&1 &
@@ -15,7 +26,7 @@ fi
 set -u
 
 _boot_ensure_self="$(/usr/bin/readlink -f "${BASH_SOURCE[0]}")"
-_boot_ensure_root="$(cd "$(dirname "$_boot_ensure_self")/.." 2>/dev/null && pwd)" || _boot_ensure_root=""
+_boot_ensure_root="$(cd "${_boot_ensure_self%/*}/.." 2>/dev/null && pwd)" || _boot_ensure_root=""
 # Shell startup may leave cwd in an untrusted checkout. Keep imports on the trusted tree.
 # Do not forward the caller's PYTHONPATH or PYTHONHOME into later Python or bootstrap processes.
 unset PYTHONPATH PYTHONHOME

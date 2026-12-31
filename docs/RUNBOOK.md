@@ -475,7 +475,8 @@ Substitute the checkout path when it is not `/workspace/omg` (the live tree is s
 [ -x /workspace/omg/scripts/boot-ensure.sh ] && /workspace/omg/scripts/boot-ensure.sh >/dev/null 2>&1
 ```
 
-`scripts/boot-ensure.sh` returns immediately, prints nothing, and is safe to call from every shell. A non-blocking
+`scripts/boot-ensure.sh` is bash. Execute it, as the documented line does. Do not source it from `sh` or `dash`.
+It returns immediately, prints nothing, and is safe to call from every shell. A non-blocking
 flock lets one worker run; later calls exit 0. The worker runs `scripts/bootstrap.sh` only when
 `.venv/bin/python` is missing or cannot import the runtime, then calls `ensure_on_invoke` so the watchdog starts
 in its configured policy mode. `OMG_WATCHDOG_AUTOSTART=0` (legacy `OMO_WATCHDOG_AUTOSTART`) skips that start.

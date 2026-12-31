@@ -312,6 +312,57 @@ def test_healthy_real_venv_is_left_in_place(tmp_path):
     assert marker.read_text() == "healthy\n"
 
 
+def test_real_dir_migration_restores_the_original_dir_when_post_swap_health_fails(tmp_path):
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    shutil.copy(ROOT / "scripts" / "bootstrap.sh", repo / "scripts" / "bootstrap.sh")
+    shutil.copy(ROOT / "scripts" / "runtime_venv_health.py", repo / "scripts" / "runtime_venv_health.py")
+    shutil.copy(ROOT / "requirements.lock", repo / "requirements.lock")
+    shutil.copytree(ROOT / "oh_my_grok", repo / "oh_my_grok", ignore=shutil.ignore_patterns("__pycache__"))
+    subprocess.run([sys.executable, "-P", "-m", "venv", str(repo / ".venv")], check=True, timeout=60)
+    subprocess.run(
+        [str(repo / ".venv" / "bin" / "python"), "-P", "-m", "pip", "install", "-q",
+         "--require-hashes", "-r", str(repo / "requirements.lock")],
+        check=True, timeout=180)
+    marker = repo / ".venv" / "keep-me"
+    marker.write_text("original\n")
+    _break_venv_python(repo)
+    env = os.environ.copy()
+    env["OMG_BOOTSTRAP_PAUSE_AT"] = "after-swap"
+    proc = subprocess.Popen(
+        [str(repo / "scripts" / "bootstrap.sh"), "--no-tools"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+    pause = repo / ".bootstrap-pause"
+    deadline = time.time() + 120
+    while time.time() < deadline and not pause.exists():
+        if proc.poll() is not None:
+            break
+        time.sleep(0.05)
+    if not pause.exists():
+        proc.kill()
+        _stdout, stderr = proc.communicate(timeout=10)
+        raise AssertionError(stderr or "bootstrap exited before pause")
+    release = (repo / ".venv").resolve()
+    (release / "bin" / "python").unlink()
+    pause.unlink()
+    _stdout, stderr = proc.communicate(timeout=60)
+    assert not (repo / ".venv").is_symlink()
+    assert (repo / ".venv").is_dir()
+    assert (repo / ".venv" / "keep-me").read_text() == "original\n"
+    assert stderr is not None
+
+
+def test_non_bash_invocation_stays_silent(tmp_path):
+    result = subprocess.run(
+        ["sh", str(SCRIPT)], capture_output=True, text=True, timeout=15, check=False)
+    assert result.returncode == 0
+    assert result.stdout == "" and result.stderr == ""
+    sourced = subprocess.run(
+        ["sh", "-c", f". {SCRIPT}"], capture_output=True, text=True, timeout=15, check=False)
+    assert sourced.returncode == 0
+    assert sourced.stdout == "" and sourced.stderr == ""
+
+
 @pytest.mark.parametrize("offline", [False, True])
 @pytest.mark.parametrize("step", ["mid-build", "after-health", "before-swap", "after-swap", "mid-gc"])
 def test_killed_rebuild_recovers_without_looping(tmp_path, step, offline):
