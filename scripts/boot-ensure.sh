@@ -1,4 +1,9 @@
-#!/usr/bin/env bash
+#!/bin/bash
+# Sourcing must not change the caller's shell. Re-exec as a child and return.
+if [ "${BASH_SOURCE[0]:-}" != "$0" ]; then
+  /bin/bash "$(/usr/bin/readlink -f "${BASH_SOURCE[0]}")" >/dev/null 2>&1 &
+  return 0
+fi
 # Restore the runtime venv after a host reset and start the watchdog if policy allows.
 # Safe to call from .bashrc and .profile: returns immediately, prints nothing, exits 0.
 # A non-blocking flock lets only one worker run. Later calls exit 0 without waiting.
@@ -9,7 +14,7 @@
 # and state/watchdog/stop. Does not clear the stop marker. Does not edit dotfiles.
 set -u
 
-_boot_ensure_self="$(readlink -f "${BASH_SOURCE[0]}")"
+_boot_ensure_self="$(/usr/bin/readlink -f "${BASH_SOURCE[0]}")"
 _boot_ensure_root="$(cd "$(dirname "$_boot_ensure_self")/.." 2>/dev/null && pwd)" || _boot_ensure_root=""
 # Shell startup may leave cwd in an untrusted checkout. Keep imports on the trusted tree.
 # Do not forward the caller's PYTHONPATH or PYTHONHOME into later Python or bootstrap processes.
@@ -186,9 +191,5 @@ _boot_ensure_main() {
   return 0
 }
 
-if [ "${BASH_SOURCE[0]}" != "$0" ]; then
-  _boot_ensure_main
-  return 0
-fi
 _boot_ensure_main
 exit 0

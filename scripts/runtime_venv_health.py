@@ -10,15 +10,17 @@ from importlib import metadata
 from pathlib import Path
 
 
-def lock_names(lock_path: Path) -> list[str]:
-    names: list[str] = []
+def lock_pins(lock_path: Path) -> list[tuple[str, str]]:
+    pins: list[tuple[str, str]] = []
     for raw in lock_path.read_text(encoding="utf-8").splitlines():
         line = raw.strip()
         if not line or line.startswith(("#", "--")) or raw[:1].isspace():
             continue
-        if "==" in line:
-            names.append(line.split("==", 1)[0].strip())
-    return names
+        if "==" not in line:
+            continue
+        name, version = line.split("==", 1)
+        pins.append((name.strip(), version.split()[0].strip()))
+    return pins
 
 
 def top_level_modules(dist: metadata.Distribution) -> list[str]:
@@ -64,12 +66,16 @@ def main(argv: list[str]) -> int:
         return 2
     lock_path = Path(argv[1]).resolve()
     os.chdir(lock_path.parent)
-    names = lock_names(lock_path)
+    pins = lock_pins(lock_path)
+    names = [name for name, _version in pins]
     locked = set(names)
-    for name in names:
+    for name, version in pins:
         try:
             dist = metadata.distribution(name)
         except metadata.PackageNotFoundError:
+            print(name)
+            return 1
+        if dist.version != version:
             print(name)
             return 1
         modules = top_level_modules(dist)
@@ -82,7 +88,7 @@ def main(argv: list[str]) -> int:
             except Exception:  # noqa: BLE001
                 print(name)
                 return 1
-    pip = Path(sys.executable).resolve().parent / "pip"
+    pip = Path(sys.prefix) / "bin" / "pip"
     probe = subprocess.run([str(pip), "--version"], capture_output=True, text=True, check=False)
     if probe.returncode != 0:
         print("pip")

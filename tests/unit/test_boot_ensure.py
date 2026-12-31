@@ -375,6 +375,95 @@ def test_missing_lock_package_code_triggers_repair(tmp_path):
     assert probe.returncode == 0, probe.stderr
 
 
+def test_health_uses_venv_pip_when_python_links_elsewhere(tmp_path):
+    repo = _temp_runtime_repo(tmp_path)
+    interpreter = tmp_path / "interpreter"
+    interpreter.mkdir()
+    real = Path(sys.executable).resolve()
+    (interpreter / "python3").symlink_to(real)
+    py = repo / ".venv" / "bin" / "python"
+    py.unlink()
+    py.symlink_to(interpreter / "python3")
+    env = os.environ.copy()
+    hidden = tmp_path / "bin"
+    hidden.mkdir()
+    env["PATH"] = str(hidden)
+    probe = subprocess.run(
+        [str(repo / ".venv" / "bin" / "python"), "-P", str(repo / "scripts" / "runtime_venv_health.py"),
+         str(repo / "requirements.lock")],
+        capture_output=True, text=True, timeout=30, check=False, env=env)
+    assert probe.returncode == 0, probe.stderr + probe.stdout
+
+
+def test_dangling_venv_symlink_restores_the_aside_directory(tmp_path):
+    repo = _temp_runtime_repo(tmp_path)
+    marker = repo / ".venv" / "keep-me"
+    marker.write_text("aside\n")
+    os.rename(repo / ".venv", repo / ".venv.bootstrap-aside")
+    (repo / ".venv").symlink_to(repo / "missing-release")
+    result = subprocess.run(
+        [str(repo / "scripts" / "bootstrap.sh"), "--no-tools"],
+        capture_output=True, text=True, timeout=180, check=False)
+    assert result.returncode == 0, result.stderr
+    assert (repo / ".venv" / "keep-me").read_text() == "aside\n"
+
+
+def test_gc_keeps_previous_release_when_the_checkout_path_has_spaces(tmp_path):
+    parent = tmp_path / "my repo"
+    parent.mkdir()
+    repo = _temp_runtime_repo(parent)
+    _break_venv_python(repo)
+    first = subprocess.run(
+        [str(repo / "scripts" / "bootstrap.sh"), "--no-tools"],
+        capture_output=True, text=True, timeout=180, check=False)
+    assert first.returncode == 0, first.stderr
+    active = (repo / ".venv").resolve()
+    previous = repo / ".venvs" / "previous-release"
+    previous.mkdir()
+    (previous / "keep").write_text("previous\n")
+    _break_venv_python(repo)
+    second = subprocess.run(
+        [str(repo / "scripts" / "bootstrap.sh"), "--no-tools"],
+        capture_output=True, text=True, timeout=180, check=False)
+    assert second.returncode == 0, second.stderr
+    assert (repo / ".venv").resolve() != active
+    kept = [path for path in (repo / ".venvs").iterdir() if path.is_dir()]
+    assert (repo / ".venv").resolve() in kept
+    assert len(kept) == 2
+
+
+def test_stale_switch_is_removed_and_not_activated(tmp_path):
+    repo = _temp_runtime_repo(tmp_path)
+    marker = repo / ".venv" / "keep-me"
+    marker.write_text("live\n")
+    (repo / ".venv.switch").symlink_to(repo / "missing-release")
+    result = subprocess.run(
+        [str(repo / "scripts" / "bootstrap.sh"), "--no-tools"],
+        capture_output=True, text=True, timeout=180, check=False)
+    assert result.returncode == 0, result.stderr
+    assert not (repo / ".venv.switch").exists()
+    assert (repo / ".venv" / "keep-me").read_text() == "live\n"
+    assert (repo / ".venv").exists()
+
+
+def test_lock_version_mismatch_triggers_rebuild(tmp_path):
+    repo = _temp_runtime_repo(tmp_path)
+    site = next((repo / ".venv" / "lib").glob("python3*/site-packages"))
+    metadata = next(site.glob("pyflakes-*.dist-info")) / "METADATA"
+    text = metadata.read_text()
+    metadata.write_text(text.replace("Version: ", "Version: 0.0.", 1))
+    result = subprocess.run(
+        [str(repo / "scripts" / "bootstrap.sh"), "--no-tools"],
+        capture_output=True, text=True, timeout=180, check=False)
+    assert result.returncode == 0, result.stderr
+    probe = subprocess.run(
+        [str(repo / ".venv" / "bin" / "python"), "-P", "-c",
+         "from importlib.metadata import version; print(version('pyflakes'))"],
+        capture_output=True, text=True, timeout=30, check=False)
+    assert probe.returncode == 0, probe.stderr
+    assert not probe.stdout.strip().startswith("0.0.")
+
+
 def test_bootstrap_works_when_the_checkout_path_has_spaces(tmp_path):
     parent = tmp_path / "my repo"
     parent.mkdir()
@@ -552,19 +641,22 @@ def test_log_redacts_secret_values(omg_home, tmp_path, monkeypatch):
     assert "[REDACTED]" in log
 
 
-def test_sourcing_the_hook_does_not_change_umask(tmp_path):
-    before = subprocess.run(["bash", "-lc", "umask"], capture_output=True, text=True, check=False).stdout
+def test_sourcing_the_hook_does_not_change_the_caller(tmp_path):
     script = (
-        "umask 022; before=$(umask); "
+        "umask 022; set +u; cd /tmp; export PYTHONPATH=/tmp/keep PYTHONHOME=/tmp/home; "
         f"source {SCRIPT}; "
-        "after=$(umask); "
-        "printf '%s %s\\n' \"$before\" \"$after\""
+        "printf 'umask=%s cwd=%s path=%s home=%s nounset=%s\\n' "
+        "\"$(umask)\" \"$PWD\" \"$PYTHONPATH\" \"$PYTHONHOME\" \"$-\""
     )
     result = subprocess.run(["bash", "-lc", script], capture_output=True, text=True, timeout=15, check=False)
     assert result.returncode == 0, result.stderr
-    left, right = result.stdout.split()
-    assert left == right
-    assert before is not None
+    assert "umask=0022" in result.stdout
+    assert "cwd=/tmp" in result.stdout
+    assert "path=/tmp/keep" in result.stdout
+    assert "home=/tmp/home" in result.stdout
+    assert "nounset=" in result.stdout
+    flags = result.stdout.strip().split("nounset=", 1)[1]
+    assert "u" not in flags
 
 
 def test_checkout_cd_failure_logs_and_exits_zero():

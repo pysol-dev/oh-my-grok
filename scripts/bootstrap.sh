@@ -1,4 +1,5 @@
-#!/usr/bin/env bash
+#!/bin/bash
+PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 # Reproducible install for a fresh clone. Idempotent. Never uses sudo and never installs system packages.
 #
 #   scripts/bootstrap.sh            runtime venv (.venv) + language-server tools (tools/)
@@ -14,7 +15,7 @@
 # Concurrent runs serialize on .bootstrap.lock so two installs cannot share a half-built venv.
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+ROOT="$(cd "$(dirname "$(/usr/bin/readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
 # Do not import modules from the caller's working directory, PYTHONPATH, or PYTHONHOME.
 unset PYTHONPATH PYTHONHOME
 cd "$ROOT"
@@ -125,13 +126,14 @@ release_name() {
 
 active_release() {
   if [ -L "$ROOT/.venv" ] || [ -d "$ROOT/.venv" ]; then
-    readlink -f "$ROOT/.venv" 2>/dev/null || true
+    /usr/bin/readlink -f "$ROOT/.venv" 2>/dev/null || true
   fi
 }
 
 # Drop releases that nothing points at. Never delete the target of .venv.
 gc_releases() {
   local active previous="" dir
+  rm -f "$ROOT/.venv.switch"
   active="$(active_release)"
   [ -n "$active" ] || return 0
   previous="$(
@@ -142,7 +144,7 @@ gc_releases() {
       if [ -d "$ROOT/.venv.bootstrap-aside" ]; then
         find "$ROOT/.venv.bootstrap-aside" -maxdepth 0 -printf '%T@ %p\n' 2>/dev/null
       fi
-    } | sort -nr | awk 'NR==1 {print $2}'
+    } | sort -nr | cut -d' ' -f2- | head -n 1
   )"
   if [ -d "$ROOT/.venvs" ]; then
     for dir in "$ROOT/.venvs"/*; do
@@ -153,11 +155,10 @@ gc_releases() {
     done
   fi
   if [ -d "$ROOT/.venv.bootstrap-aside" ] \
-      && [ "$(readlink -f "$ROOT/.venv.bootstrap-aside")" != "$active" ] \
+      && [ "$(/usr/bin/readlink -f "$ROOT/.venv.bootstrap-aside")" != "$active" ] \
       && [ "$ROOT/.venv.bootstrap-aside" != "$previous" ]; then
     rm -rf "$ROOT/.venv.bootstrap-aside"
   fi
-  rm -f "$ROOT/.venv.switch"
 }
 
 # Build a release at its final path, then point .venv at it with rename(2).
@@ -174,7 +175,14 @@ rebuild_venv() {
   previous="$(active_release)"
   ln -s "$dest" "$ROOT/.venv.switch"
   bootstrap_pause before-swap
-  if [ -e "$ROOT/.venv" ] && [ ! -L "$ROOT/.venv" ]; then
+  if [ ! -L "$ROOT/.venv.switch" ] || ! runtime_tree_ok "$(/usr/bin/readlink -f "$ROOT/.venv.switch")"; then
+    rm -f "$ROOT/.venv.switch"
+    rm -rf "$dest"
+    return 1
+  fi
+  if [ -L "$ROOT/.venv" ] && [ ! -e "$ROOT/.venv" ]; then
+    rm -f "$ROOT/.venv"
+  elif [ -e "$ROOT/.venv" ] && [ ! -L "$ROOT/.venv" ]; then
     mv "$ROOT/.venv" "$ROOT/.venv.bootstrap-aside"
   fi
   mv -T "$ROOT/.venv.switch" "$ROOT/.venv"
@@ -195,7 +203,11 @@ rebuild_venv() {
 }
 
 recover_runtime_venv() {
-  if [ ! -e "$ROOT/.venv" ] && [ -d "$ROOT/.venv.bootstrap-aside" ]; then
+  rm -f "$ROOT/.venv.switch"
+  if [ -L "$ROOT/.venv" ] && [ ! -e "$ROOT/.venv" ]; then
+    rm -f "$ROOT/.venv"
+  fi
+  if [ ! -e "$ROOT/.venv" ] && [ ! -L "$ROOT/.venv" ] && [ -d "$ROOT/.venv.bootstrap-aside" ]; then
     mv "$ROOT/.venv.bootstrap-aside" "$ROOT/.venv"
   fi
   gc_releases
@@ -216,7 +228,9 @@ if [ "$CHECK" = 0 ]; then
       fi
     fi
     if ! runtime_deps_ok; then
-      rebuild_venv || true
+      if ! rebuild_venv; then
+        say "bootstrap: runtime rebuild failed" >&2
+      fi
     fi
   fi
 fi
