@@ -750,7 +750,8 @@ def _serve_lock(paths: Paths) -> tuple[InstanceLock | None, dict | None]:
         # retrying for seconds. Retry only while the lock looks busy but no live
         # watchdog pid is visible yet, which is the short status-probe race.
         holder = _read_pid(paths)
-        if holder and _pid_alive(holder) and _is_watchdog_process(holder, paths):
+        if (holder and _lock_busy(paths) and _pid_alive(holder)
+                and _is_watchdog_process(holder, paths)):
             log.warning("watchdog already running pid=%s", holder)
             return None, {"ok": True, "already_running": True, "pid": holder, "ticks": 0}
         if not lock.acquire(retry_seconds=0.4):

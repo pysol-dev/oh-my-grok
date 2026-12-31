@@ -705,6 +705,27 @@ def test_doctor_reports_off_stale_and_alive(omg_home):
     assert watchdog.status(paths)["alive"] is False
 
 
+def test_serve_lock_ignores_a_live_pidfile_when_the_lock_is_free(omg_home):
+    """A live pidfile is not enough. The instance lock must actually be held."""
+    import sys
+
+    paths = get_paths()
+    paths.ensure()
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)", "watchdog", "oh_my_grok", "run"],
+        env={**os.environ, "OMG_HOME": str(paths.root)})
+    try:
+        (paths.state_dir / "watchdog").mkdir(parents=True, exist_ok=True)
+        watchdog._pid_path(paths).write_text(str(child.pid))
+        assert watchdog._lock_busy(paths) is False
+        held, early = watchdog._serve_lock(paths)
+        assert early is None and held is not None
+        held.release()
+    finally:
+        child.kill()
+        child.wait(timeout=5)
+
+
 def test_losing_daemon_exits_promptly_when_another_holder_owns_the_lock(omg_home):
     paths = get_paths()
     paths.ensure()
