@@ -453,6 +453,22 @@ def test_status_reports_alive_until_the_heartbeat_is_stale(omg_home):
         lock.release()
 
 
+def test_signal_kill_does_not_need_the_tracking_lock():
+    """The signal path must finish even when the tracking lock is already held."""
+    from oh_my_grok import proctrack
+
+    proc = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    proctrack.begin()
+    proctrack.register(proc)
+    proctrack._lock.acquire()
+    try:
+        proctrack.kill_recorded()
+    finally:
+        proctrack._lock.release()
+        proctrack.end()
+    assert proc.poll() is not None
+
+
 def test_doctor_resets_proctrack_when_a_later_check_raises(omg_home, monkeypatch):
     from oh_my_grok import cli, proctrack
 

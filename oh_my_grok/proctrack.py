@@ -67,6 +67,20 @@ def kill_all() -> None:
         _kill_group(proc, pgid)
 
 
+def kill_recorded() -> None:
+    """Kill tracked groups without taking the tracking lock.
+
+    A signal handler can run while the main thread holds ``_lock``. This path
+    only reads the current child list and sends SIGKILL to each recorded group.
+    """
+    children = list(_children)
+    for _proc, pgid in children:
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            continue
+
+
 def _kill_group(proc: subprocess.Popen[Any], pgid: int | None = None) -> None:
     group = proc.pid if pgid is None else pgid
     try:

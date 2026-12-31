@@ -288,7 +288,7 @@ def _doctor_run(deadline: float, fn, *, seconds: float = _DOCTOR_CHECK_SECONDS) 
 
 def _doctor_signal(signum, _frame) -> None:
     from . import proctrack
-    proctrack.kill_all()
+    proctrack.kill_recorded()
     signal.signal(signum, signal.SIG_DFL)
     os.kill(os.getpid(), signum)
 
