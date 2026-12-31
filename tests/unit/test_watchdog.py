@@ -453,6 +453,39 @@ def test_status_reports_alive_until_the_heartbeat_is_stale(omg_home):
         lock.release()
 
 
+def test_proctrack_kills_group_after_direct_child_exits(tmp_path):
+    """A grandchild must die even when the registered child has already exited."""
+    from oh_my_grok import proctrack
+
+    pidfile = tmp_path / "grandchild.pid"
+    proc = subprocess.Popen(
+        ["bash", "-c", f"sleep 30 & echo $! > {str(pidfile)!r}; exit 0"],
+        start_new_session=True)
+    proc.wait(timeout=5)
+    deadline = time.time() + 2
+    while time.time() < deadline and not pidfile.exists():
+        time.sleep(0.05)
+    grandchild = int(pidfile.read_text())
+    proctrack.begin()
+    try:
+        proctrack.register(proc)
+        # register records proc.pid as the pgid. The child has exited, but the
+        # group id was the pid assigned at spawn.
+        proctrack.kill_all()
+    finally:
+        proctrack.end()
+    alive = True
+    deadline = time.time() + 2
+    while time.time() < deadline:
+        try:
+            os.kill(grandchild, 0)
+        except OSError:
+            alive = False
+            break
+        time.sleep(0.05)
+    assert alive is False
+
+
 def test_doctor_does_not_list_locks_after_version_check_deadline(omg_home, tmp_path, monkeypatch):
     """Once the backup check deadline passes, doctor must not start another restic call."""
     from oh_my_grok import cli

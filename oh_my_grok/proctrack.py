@@ -15,7 +15,7 @@ from typing import Any
 _lock = threading.Lock()
 _active = False
 _deadline: float | None = None
-_children: list[subprocess.Popen[Any]] = []
+_children: list[tuple[subprocess.Popen[Any], int]] = []
 
 
 def begin() -> None:
@@ -54,27 +54,29 @@ def register(proc: subprocess.Popen[Any]) -> None:
     if not _active:
         return
     with _lock:
-        _children.append(proc)
+        # start_new_session makes the child pid the process-group id. Record it
+        # now: getpgid fails after the direct child has already exited.
+        _children.append((proc, proc.pid))
 
 
 def kill_all() -> None:
     with _lock:
         children = list(_children)
         _children.clear()
-    for proc in children:
-        _kill_group(proc)
+    for proc, pgid in children:
+        _kill_group(proc, pgid)
 
 
-def _kill_group(proc: subprocess.Popen[Any]) -> None:
-    if proc.poll() is not None:
-        return
+def _kill_group(proc: subprocess.Popen[Any], pgid: int | None = None) -> None:
+    group = proc.pid if pgid is None else pgid
     try:
-        os.killpg(proc.pid, signal.SIGKILL)
+        os.killpg(group, signal.SIGKILL)
     except (ProcessLookupError, PermissionError, OSError):
-        try:
-            proc.kill()
-        except (ProcessLookupError, OSError):
-            return
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except (ProcessLookupError, OSError):
+                return
     try:
         proc.wait(timeout=1)
     except subprocess.TimeoutExpired:
