@@ -801,7 +801,7 @@ def test_serve_lock_ignores_a_live_pidfile_when_the_lock_is_free(omg_home):
         env={**os.environ, "OMG_HOME": str(paths.root)})
     try:
         (paths.state_dir / "watchdog").mkdir(parents=True, exist_ok=True)
-        watchdog._pid_path(paths).write_text(str(child.pid))
+        watchdog._write_pid(paths, child.pid)
         assert watchdog._lock_busy(paths) is False
         held, early = watchdog._serve_lock(paths)
         assert early is None and held is not None
