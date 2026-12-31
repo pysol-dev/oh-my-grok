@@ -831,6 +831,17 @@ def test_boot_hook_status_reads_dotfiles_and_does_not_write(tmp_path):
     bashrc.write_text(HOOK_LINE + "\n")
     present = boot_hook_status(tmp_path)
     assert present["status"] == "PASS" and ".bashrc" in present["detail"]
+    bashrc.write_text("# empty\n")
+    profile.write_text(". /opt/omg/scripts/boot-ensure.sh\n")
+    sourced_profile = boot_hook_status(tmp_path)
+    assert sourced_profile["status"] == "WARN"
+    assert "sh/dash" in sourced_profile["detail"]
+    profile.write_text("source /opt/omg/scripts/boot-ensure.sh\n")
+    assert boot_hook_status(tmp_path)["status"] == "WARN"
+    profile.write_text(HOOK_LINE + "\n")
+    assert boot_hook_status(tmp_path)["status"] == "PASS"
+    bashrc.write_text(HOOK_LINE + "\n")
+    profile.write_text(before[1])
     after = (bashrc.read_text(), profile.read_text())
     assert after[1] == before[1]
     assert bashrc.read_text() == HOOK_LINE + "\n"

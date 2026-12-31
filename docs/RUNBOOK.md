@@ -485,10 +485,11 @@ under `OMG_HOME` (or the checkout when that variable is unset), with timestamps,
 redacted. Concurrent `scripts/bootstrap.sh` runs serialize on `.bootstrap.lock`.
 
 `omg doctor` has a `boot_hook` row. It reads `.bashrc` and `.profile` and does not write them. The row is `PASS`
-when either file has an uncommented command that invokes `scripts/boot-ensure.sh`, and `WARN` when neither does.
-Accepted forms include the documented hook line, `bash` or `sh`, `.` or `source`, an environment prefix, a
-subshell, and `nice`. A comment or an `echo` that only mentions the script does not count. A warning does not
-fail doctor.
+when `.bashrc` invokes `scripts/boot-ensure.sh`, or when `.profile` executes that script. `.profile` is often
+read by `sh` or `dash`, and the hook returns immediately when those shells source it, so a `.profile` line that
+only uses `.` or `source` is `WARN`. Accepted forms include the documented hook line, `bash` or `sh`, an
+environment prefix, a subshell, and `nice`. `.` or `source` counts as `PASS` in `.bashrc`. A comment or an
+`echo` that only mentions the script does not count. A warning does not fail doctor.
 
 `omg doctor` has a `watchdog_maintenance` row with the last stall-check time and the last successful reconcile time
 (`never` until the first one). The row does not by itself fail doctor. The existing `watchdog` row still fails when

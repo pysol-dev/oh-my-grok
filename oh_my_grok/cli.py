@@ -153,8 +153,10 @@ def _is_boot_script(word: str) -> bool:
     return word == _BOOT_HOOK_SCRIPT or word.endswith("/" + _BOOT_HOOK_SCRIPT)
 
 
-def _segment_invokes_boot_ensure(words: list[str]) -> bool:
+def _segment_boot_ensure_mode(words: list[str]) -> str | None:
+    """Return ``exec``, ``source``, or ``None`` for one shell segment."""
     index = 0
+    sourced = False
     while index < len(words):
         word = words[index]
         if word in {"(", ")"} or word in _BOOT_HOOK_SKIP:
@@ -170,24 +172,42 @@ def _segment_invokes_boot_ensure(words: list[str]) -> bool:
             elif index < len(words) and words[index].startswith("-"):
                 index += 1
             continue
+        if word in {".", "source"}:
+            sourced = True
+            index += 1
+            continue
         if word in _BOOT_HOOK_PREFIXES or word.rsplit("/", 1)[-1] in {"bash", "sh", "env"}:
             index += 1
             continue
-        return _is_boot_script(word)
-    return False
+        if _is_boot_script(word):
+            return "source" if sourced else "exec"
+        return None
+    return None
 
 
-def _line_invokes_boot_ensure(line: str) -> bool:
+def _segment_invokes_boot_ensure(words: list[str]) -> bool:
+    return _segment_boot_ensure_mode(words) is not None
+
+
+def _line_boot_ensure_mode(line: str) -> str | None:
     tokens = _shell_tokens(_shell_code(line))
     segment: list[str] = []
+    found: str | None = None
     for token in tokens + [";"]:
         if token in {";", "&&", "||", "|", "&"} or (token in _BOOT_HOOK_BREAKS and not segment):
-            if _segment_invokes_boot_ensure(segment):
-                return True
+            mode = _segment_boot_ensure_mode(segment)
+            if mode == "exec":
+                return "exec"
+            if mode == "source":
+                found = "source"
             segment = []
             continue
         segment.append(token)
-    return False
+    return found
+
+
+def _line_invokes_boot_ensure(line: str) -> bool:
+    return _line_boot_ensure_mode(line) is not None
 
 
 def boot_hook_status(home: Path | None = None) -> BootHookStatus:
@@ -198,18 +218,36 @@ def boot_hook_status(home: Path | None = None) -> BootHookStatus:
     script does not count.
     """
     root = Path(home) if home is not None else Path(os.environ.get("HOME") or Path.home())
-    present: list[str] = []
+    bashrc_mode: str | None = None
+    profile_mode: str | None = None
     for name in (".bashrc", ".profile"):
         path = root / name
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        if any(_line_invokes_boot_ensure(line) for line in text.splitlines()):
-            present.append(name)
-    if present:
+        mode = None
+        for line in text.splitlines():
+            found = _line_boot_ensure_mode(line)
+            if found == "exec":
+                mode = "exec"
+                break
+            if found == "source":
+                mode = "source"
+        if name == ".bashrc":
+            bashrc_mode = mode
+        else:
+            profile_mode = mode
+    # .bashrc is read by bash, so sourcing the hook there still runs it. .profile
+    # may be read by sh or dash, and boot-ensure.sh returns immediately when sourced
+    # from those shells.
+    if bashrc_mode or profile_mode == "exec":
+        present = [name for name, mode in ((".bashrc", bashrc_mode), (".profile", profile_mode)) if mode]
         return {"check": "boot_hook", "ok": True, "status": "PASS",
                 "detail": "present in " + ",".join(present)}
+    if profile_mode == "source":
+        return {"check": "boot_hook", "ok": True, "status": "WARN",
+                "detail": "sourced from .profile; sh/dash will not run the hook (see docs/RUNBOOK.md)"}
     return {"check": "boot_hook", "ok": True, "status": "WARN",
             "detail": "absent from .bashrc and .profile (see docs/RUNBOOK.md)"}
 
