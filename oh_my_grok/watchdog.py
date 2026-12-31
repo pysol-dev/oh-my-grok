@@ -552,9 +552,23 @@ def ensure_on_invoke(paths: Paths | None = None) -> dict:
                 "error": redact(f"{type(exc).__name__}: {exc}")[:200]}
 
 
+def _runtime_home_missing(paths: Paths) -> bool:
+    """True when OMG_HOME/OMO_HOME (or the resolved root) is not an existing directory."""
+    try:
+        return not paths.root.is_dir()
+    except OSError:
+        return True
+
+
 def _ensure_on_invoke(paths: Paths) -> dict:
     if _autostart_opted_out():
         return {"ok": True, "started": False, "reason": "opt_out"}
+    if _runtime_home_missing(paths):
+        # Autostart is silent: do not create the home, the state tree, or a daemon.
+        if not log.handlers:
+            log.addHandler(logging.NullHandler())
+        log.warning("watchdog autostart skipped; runtime home does not exist: %s", paths.root)
+        return {"ok": True, "started": False, "reason": "missing_home"}
     if _pytest_blocks_autostart(paths):
         return {"ok": True, "started": False, "reason": "test_suite"}
     policy = load_policy(paths.config_dir)
