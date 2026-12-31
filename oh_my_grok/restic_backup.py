@@ -258,16 +258,21 @@ def reap_stale_staging(paths: Paths) -> bool:
     home, never on the agent store.
     """
     directory = paths.state_dir / "backup"
+    lock_path = directory / "operation.lock"
+    root = staging_root(paths)
+    if not lock_path.exists() and not _private_staging(root):
+        return False
+    # Hold the operation lock across the delete. Creating the lock file here is
+    # limited to a real cleanup, so a concurrent first backup cannot lose staging.
     directory.mkdir(parents=True, exist_ok=True)
     os.chmod(directory, 0o700)
-    fd = os.open(directory / "operation.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return False
         try:
-            root = staging_root(paths)
             if not _private_staging(root):
                 return False
             shutil.rmtree(root)
@@ -648,7 +653,9 @@ def _read_some(pipe, buf: bytearray, *, limit: int | None) -> bool:
 
 
 def _stream(argv: list[str], env: dict[str, str], timeout: float) -> CommandResult:
+    from . import proctrack
     proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, start_new_session=True)
+    proctrack.register(proc)
     assert proc.stdout is not None and proc.stderr is not None
     os.set_blocking(proc.stdout.fileno(), False)
     os.set_blocking(proc.stderr.fileno(), False)
@@ -835,8 +842,9 @@ def init_repo(paths: Paths, *, runner: Runner | None = None) -> dict[str, Any]:
 
 def run_backup(conn: sqlite3.Connection, paths: Paths, *, force: bool = False, now: float | None = None,
                runner: Runner | None = None) -> dict[str, Any]:
-    reap_stale_staging(paths)
     policy = _policy(paths)
+    repo = _require_repo(policy)
+    reap_stale_staging(paths)
     moment = time.time() if now is None else now
     status = load_status(paths)
     gen_now = current_generation(conn)
@@ -847,7 +855,6 @@ def run_backup(conn: sqlite3.Connection, paths: Paths, *, force: bool = False, n
         return {"ok": True, "skipped": True, "reason": "schedule"}
     if not force and _efbig_backoff(status, moment, policy):
         return {"ok": True, "skipped": True, "reason": "efbig"}
-    repo = _require_repo(policy)
     password = _password_for(conn, paths, now=moment)
     timeout = _timeout(policy)
     with operation_lock(conn, paths) as held:
@@ -1194,12 +1201,22 @@ def _check(name: str, ok: bool, detail: str, status: str | None = None) -> dict[
 
 
 def _restic_version(binary: Path) -> str:
+    from . import proctrack
     try:
-        cp = subprocess.run([str(binary), "version"], capture_output=True, text=True, timeout=15, check=False,
-                            env=scrubbed_environ())
+        if proctrack.active():
+            cp = proctrack.run([str(binary), "version"], timeout=proctrack.remaining(15, None),
+                               env=scrubbed_environ())
+        else:
+            cp = subprocess.run([str(binary), "version"], capture_output=True, text=True, timeout=15, check=False,
+                                env=scrubbed_environ())
     except (OSError, subprocess.TimeoutExpired):
         return ""
     return (cp.stdout or "") + (cp.stderr or "")
+
+
+# Doctor must finish well inside the CLI's 90s subprocess budget. Repository lock
+# listing uses this cap instead of the 10-minute backup timeout.
+DOCTOR_RESTIC_TIMEOUT = 12.0
 
 
 def doctor_report(paths: Paths | None = None, *, now: float | None = None,
@@ -1265,7 +1282,8 @@ def doctor_report(paths: Paths | None = None, *, now: float | None = None,
             checks.append(_check("backup_repo", True, str(repo)))
             checks.append(_check("backup_files", True, "no file >= 15 MiB"))
         checks.append(_check("backup_store_size", True, f"bytes={total}"))
-        checks.append(_lock_check(paths, repo, policy, now=now, runner=runner))
+        checks.append(_lock_check(paths, repo, policy, now=now, runner=runner,
+                                 timeout=DOCTOR_RESTIC_TIMEOUT))
     consecutive, efbig, recent_failure = _failure_view(paths)
     if recent_failure or efbig or consecutive >= 3:
         reason = "recent efbig" if efbig else "recent backup failure"
@@ -1334,13 +1352,14 @@ def _backup_age_check(paths: Paths, policy: dict, now: float) -> dict[str, Any]:
 
 
 def _lock_check(paths: Paths, repo: Path, policy: dict, *, now: float | None,
-                runner: Runner | None) -> dict[str, Any]:
+                runner: Runner | None, timeout: float | None = None) -> dict[str, Any]:
     raw = os.environ.get(PASSWORD_ENV) or ""
     if len(raw) < MIN_PASSWORD_CHARS:
         return _check("backup_locks", True, "not read (password unset)", "WARN")
     moment = time.time() if now is None else now
+    limit = float(timeout) if timeout is not None else _timeout(policy)
     try:
-        locks = list_locks(paths, repo, password=require_password(), timeout=_timeout(policy), runner=runner)
+        locks = list_locks(paths, repo, password=require_password(), timeout=limit, runner=runner)
     except BackupFailed as exc:
         return _check("backup_locks", True, f"not read ({exc.reason})", "WARN")
     machines = []

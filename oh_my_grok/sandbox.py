@@ -62,14 +62,21 @@ def probe() -> Probe:
     if not bw:
         return Probe(False, "none", "no sandbox available: bwrap (bubblewrap) not installed")
     try:
-        vp = subprocess.run([bw, "--version"], capture_output=True, text=True, timeout=10,
-                            env=scrubbed_environ(), check=False)
+        from . import proctrack
+        if proctrack.active():
+            vp = proctrack.run([bw, "--version"], timeout=10, env=scrubbed_environ())
+        else:
+            vp = subprocess.run([bw, "--version"], capture_output=True, text=True, timeout=10,
+                                env=scrubbed_environ(), check=False)
         m = BWRAP_VERSION_RE.fullmatch(vp.stdout.strip()) if vp.returncode == 0 else None
         if not m:
             return Probe(False, "none", "no sandbox available: unexpected `bwrap --version` output "
                          f"(exit {vp.returncode}): {vp.stdout.strip()[:60]!r}")
-        cp = subprocess.run([bw, *base_args(), "--", "/usr/bin/true"], capture_output=True, text=True, timeout=20,
-                            env=scrubbed_environ(), check=False)
+        if proctrack.active():
+            cp = proctrack.run([bw, *base_args(), "--", "/usr/bin/true"], timeout=20, env=scrubbed_environ())
+        else:
+            cp = subprocess.run([bw, *base_args(), "--", "/usr/bin/true"], capture_output=True, text=True, timeout=20,
+                                env=scrubbed_environ(), check=False)
     except (OSError, subprocess.SubprocessError) as e:
         return Probe(False, "none", f"no sandbox available: bwrap failed to start ({type(e).__name__})")
     if cp.returncode != 0:
@@ -115,9 +122,13 @@ def namespace_self_check(bw: str) -> str | None:
     os.close(fd)
     pkg = str(Path(__file__).resolve().parent)
     try:
-        cp = subprocess.run([bw, *base_args(), "--", "/usr/bin/python3", "-I", "-S", "-c", _SELF_CHECK, nonce,
-                             sentinel, pkg], capture_output=True, text=True, timeout=30,
-                            env=scrubbed_environ(), check=False)
+        from . import proctrack
+        argv = [bw, *base_args(), "--", "/usr/bin/python3", "-I", "-S", "-c", _SELF_CHECK, nonce, sentinel, pkg]
+        if proctrack.active():
+            cp = proctrack.run(argv, timeout=30, env=scrubbed_environ())
+        else:
+            cp = subprocess.run(argv, capture_output=True, text=True, timeout=30,
+                                env=scrubbed_environ(), check=False)
     except (OSError, subprocess.SubprocessError) as e:
         return f"probe did not run ({type(e).__name__})"
     finally:

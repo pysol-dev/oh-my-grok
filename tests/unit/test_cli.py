@@ -59,6 +59,23 @@ def test_argument_validation_exit_2(args):
     assert run(args).returncode == 2
 
 
+def test_doctor_loads_policy_once(omg_home, monkeypatch):
+    from oh_my_grok import cli
+
+    calls = []
+    real = cli.load_policy
+
+    def _counted(config_dir):
+        calls.append(str(config_dir))
+        return real(config_dir)
+
+    monkeypatch.setattr(cli, "load_policy", _counted)
+    run(["migrate"], env=dict(os.environ))
+    args = type("Args", (), {"json": True})()
+    cli.cmd_doctor(args)
+    assert len(calls) == 1
+
+
 def test_doctor_and_migrate_in_isolated_home(omg_home):
     env = dict(os.environ)
     r = run(["migrate", "--dry-run", "--json"], env=env)

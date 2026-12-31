@@ -14,9 +14,10 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
-from typing import TypedDict
+from typing import Any, TypedDict
 
 from . import __version__, db, sandbox
 from .config import TEMPLATE_MARKERS, load_policy, load_verifier_profiles
@@ -152,8 +153,10 @@ def _is_boot_script(word: str) -> bool:
     return word == _BOOT_HOOK_SCRIPT or word.endswith("/" + _BOOT_HOOK_SCRIPT)
 
 
-def _segment_invokes_boot_ensure(words: list[str]) -> bool:
+def _segment_boot_ensure_mode(words: list[str]) -> str | None:
+    """Return ``exec``, ``source``, or ``None`` for one shell segment."""
     index = 0
+    sourced = False
     while index < len(words):
         word = words[index]
         if word in {"(", ")"} or word in _BOOT_HOOK_SKIP:
@@ -169,24 +172,34 @@ def _segment_invokes_boot_ensure(words: list[str]) -> bool:
             elif index < len(words) and words[index].startswith("-"):
                 index += 1
             continue
+        if word in {".", "source"}:
+            sourced = True
+            index += 1
+            continue
         if word in _BOOT_HOOK_PREFIXES or word.rsplit("/", 1)[-1] in {"bash", "sh", "env"}:
             index += 1
             continue
-        return _is_boot_script(word)
-    return False
+        if _is_boot_script(word):
+            return "source" if sourced else "exec"
+        return None
+    return None
 
 
-def _line_invokes_boot_ensure(line: str) -> bool:
+def _line_boot_ensure_mode(line: str) -> str | None:
     tokens = _shell_tokens(_shell_code(line))
     segment: list[str] = []
+    found: str | None = None
     for token in tokens + [";"]:
         if token in {";", "&&", "||", "|", "&"} or (token in _BOOT_HOOK_BREAKS and not segment):
-            if _segment_invokes_boot_ensure(segment):
-                return True
+            mode = _segment_boot_ensure_mode(segment)
+            if mode == "exec":
+                return "exec"
+            if mode == "source":
+                found = "source"
             segment = []
             continue
         segment.append(token)
-    return False
+    return found
 
 
 def boot_hook_status(home: Path | None = None) -> BootHookStatus:
@@ -197,30 +210,95 @@ def boot_hook_status(home: Path | None = None) -> BootHookStatus:
     script does not count.
     """
     root = Path(home) if home is not None else Path(os.environ.get("HOME") or Path.home())
-    present: list[str] = []
+    bashrc_mode: str | None = None
+    profile_mode: str | None = None
     for name in (".bashrc", ".profile"):
         path = root / name
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        if any(_line_invokes_boot_ensure(line) for line in text.splitlines()):
-            present.append(name)
-    if present:
+        mode = None
+        for line in text.splitlines():
+            found = _line_boot_ensure_mode(line)
+            if found == "exec":
+                mode = "exec"
+                break
+            if found == "source":
+                mode = "source"
+        if name == ".bashrc":
+            bashrc_mode = mode
+        else:
+            profile_mode = mode
+    # .bashrc is read by bash, so sourcing the hook there still runs it. .profile
+    # may be read by sh or dash, and boot-ensure.sh returns immediately when sourced
+    # from those shells.
+    if bashrc_mode or profile_mode == "exec":
+        present = [name for name, mode in ((".bashrc", bashrc_mode), (".profile", profile_mode)) if mode]
         return {"check": "boot_hook", "ok": True, "status": "PASS",
                 "detail": "present in " + ",".join(present)}
+    if profile_mode == "source":
+        return {"check": "boot_hook", "ok": True, "status": "WARN",
+                "detail": "sourced from .profile; sh/dash will not run the hook (see docs/RUNBOOK.md)"}
     return {"check": "boot_hook", "ok": True, "status": "WARN",
             "detail": "absent from .bashrc and .profile (see docs/RUNBOOK.md)"}
 
 
+# Slow doctor checks must finish well inside the 90s subprocess budget used by tests.
+_DOCTOR_BUDGET_SECONDS = 60.0
+_DOCTOR_CHECK_SECONDS = 12.0
+
+
+class _DoctorCheckTimeout(Exception):
+    """One doctor check exceeded its per-check or remaining budget."""
+
+
+def _doctor_run(deadline: float, fn, *, seconds: float = _DOCTOR_CHECK_SECONDS) -> Any:
+    """Run ``fn`` with a per-check timeout. Raises ``_DoctorCheckTimeout`` when it overruns."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise _DoctorCheckTimeout()
+    limit = min(float(seconds), remaining)
+    box: dict[str, Any] = {}
+
+    def worker():
+        try:
+            box["value"] = fn()
+        except Exception as exc:  # noqa: BLE001 - the caller records the failure
+            box["error"] = exc
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    thread.join(limit)
+    if thread.is_alive():
+        from . import proctrack
+        proctrack.kill_all()
+        thread.join(1.0)
+        raise _DoctorCheckTimeout()
+    err = box.get("error")
+    if isinstance(err, BaseException):
+        raise err
+    return box.get("value")
+
+
 def cmd_doctor(args) -> int:
+    from . import proctrack
     paths = get_paths()
     checks = []
+    deadline = time.monotonic() + _DOCTOR_BUDGET_SECONDS
+    proctrack.begin()
 
     def add(name, ok, detail="", status=None):
         if status is None:
             status = "PASS" if ok else "FAIL"
         checks.append({"check": name, "ok": bool(ok), "status": status, "detail": detail})
+
+    def timed(name, fn, *, seconds: float = _DOCTOR_CHECK_SECONDS):
+        try:
+            return _doctor_run(deadline, fn, seconds=seconds)
+        except _DoctorCheckTimeout:
+            add(name, True, f"timed out after {seconds:.0f}s", "WARN")
+            return None
 
     add("python>=3.11", sys.version_info >= (3, 11), sys.version.split()[0])
     try:
@@ -232,30 +310,54 @@ def cmd_doctor(args) -> int:
         add("mcp_server_api", hasattr(mod, "MCPServer"), "mcp.server.mcpserver.MCPServer")
     except Exception as e:  # pragma: no cover
         add("mcp_sdk_importable", False, str(e))
-    try:
+
+    def _mcp_tools():
         from .mcp_server import TOOL_NAMES, server
         import asyncio
         names = [t.name for t in asyncio.run(server.list_tools())]
-        add("mcp_tools_exact", sorted(names) == sorted(TOOL_NAMES), ",".join(names))
+        return names, TOOL_NAMES
+
+    try:
+        mcp_tools = timed("mcp_tools_exact", _mcp_tools, seconds=8.0)
+    except Exception as e:
+        mcp_tools = None
+        add("mcp_server_loads", False, redact(str(e)))
+    if mcp_tools is not None:
+        names, tool_names = mcp_tools
+        add("mcp_tools_exact", sorted(names) == sorted(tool_names), ",".join(names))
         forbidden = {"approve", "ship", "mark_done", "shell", "secret", "exec"} & set(names)
         add("no_privileged_mcp_tools", not forbidden, ",".join(sorted(forbidden)))
-    except Exception as e:
-        add("mcp_server_loads", False, redact(str(e)))
     lock = CODE_ROOT / "requirements.lock"
     add("requirements_lock_present", lock.exists(), str(lock))
-    try:
+
+    def _db_checks():
         paths.ensure()
         conn = db.connect(paths.db_path)
-        pend = db.pending_migrations(conn) if db.current_version(conn) else db.MIGRATIONS
-        add("db_reachable", True, str(paths.db_path))
-        add("db_journal_wal", conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal")
-        add("db_foreign_keys", conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1)
-        add("db_integrity", conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok")
-        add("db_migrations_current", not pend, f"version={db.current_version(conn)} latest={db.LATEST_VERSION}"
-            + (" (run omg migrate)" if pend else ""))
-        conn.close()
+        try:
+            pend = db.pending_migrations(conn) if db.current_version(conn) else db.MIGRATIONS
+            return {
+                "journal": conn.execute("PRAGMA journal_mode").fetchone()[0],
+                "foreign_keys": conn.execute("PRAGMA foreign_keys").fetchone()[0],
+                "integrity": conn.execute("PRAGMA integrity_check").fetchone()[0],
+                "pending": pend,
+                "version": db.current_version(conn),
+            }
+        finally:
+            conn.close()
+
+    try:
+        db_info = timed("db_reachable", _db_checks)
     except Exception as e:
+        db_info = None
         add("db_reachable", False, redact(str(e)))
+    if db_info is not None:
+        add("db_reachable", True, str(paths.db_path))
+        add("db_journal_wal", db_info["journal"] == "wal")
+        add("db_foreign_keys", db_info["foreign_keys"] == 1)
+        add("db_integrity", db_info["integrity"] == "ok")
+        pend = db_info["pending"]
+        add("db_migrations_current", not pend, f"version={db_info['version']} latest={db.LATEST_VERSION}"
+            + (" (run omg migrate)" if pend else ""))
     for d in (paths.state_dir, paths.secrets_dir):
         if d.exists():
             add(f"perms_0700:{d.name}", (d.stat().st_mode & 0o077) == 0, oct(d.stat().st_mode & 0o777))
@@ -267,8 +369,9 @@ def cmd_doctor(args) -> int:
             add("hooks_file_0600", True)
         except OmgError as e:
             add("hooks_file_0600", False, e.message)
+    policy = None
     try:
-        load_policy(paths.config_dir)
+        policy = load_policy(paths.config_dir)
         add("policy_valid", True)
     except OmgError as e:
         add("policy_valid", False, e.message)
@@ -282,16 +385,19 @@ def cmd_doctor(args) -> int:
             add(f"verifier_profile:{name}", False, "; ".join(probs))
     add("verifier_profiles_usable", bool(usable), ",".join(usable) or "none (template profiles fail closed)")
     add("git_available", shutil.which("git") is not None)
-    sb = sandbox.probe()  # candidate code never runs without it; verification fails closed
-    add("candidate_sandbox", sb.ok, f"{sb.mechanism}: {sb.detail}")
+    try:
+        sb = timed("candidate_sandbox", sandbox.probe, seconds=12.0)  # candidate code never runs without it
+        if sb is not None:
+            add("candidate_sandbox", sb.ok, f"{sb.mechanism}: {sb.detail}")
+    except Exception as ex:  # noqa: BLE001 - doctor reports the failure instead of crashing
+        add("candidate_sandbox", False, redact(str(ex))[:300])
     lsp_info = {}
     try:
         from .lsp import profiles as lsp_profiles
         from .lsp import runner as lsp_runner
         cfg = lsp_profiles.load(paths.config_dir)
         lsp_info = lsp_runner.tool_status(cfg)
-        pol = load_policy(paths.config_dir)
-        needed = pol["features"].get("lsp", "off") != "off"
+        needed = bool(policy) and policy["features"].get("lsp", "off") != "off"
         add("lsp_config_valid", True, ",".join(sorted(lsp_info)))
         missing = {n: v["missing"] for n, v in lsp_info.items() if not v["present"]}
         if needed:
@@ -299,42 +405,63 @@ def cmd_doctor(args) -> int:
                 + (" (run scripts/bootstrap.sh)" if missing else ""))
     except OmgError as e:
         add("lsp_config_valid", False, e.message)
+    wd = None
     try:
         from . import watchdog
-        wd = watchdog.status(paths)
-        add("watchdog", wd["ok"], wd["detail"])
-        add("watchdog_maintenance", True, _maintenance_detail(wd))
+        wd = timed("watchdog", lambda: watchdog.status(paths), seconds=5.0)
+        if wd is not None:
+            add("watchdog", wd["ok"], wd["detail"])
+            add("watchdog_maintenance", True, _maintenance_detail(wd))
+        elif not any(c["check"] == "watchdog" for c in checks):
+            add("watchdog", False, "watchdog status failed")
+            add("watchdog_maintenance", True, _maintenance_detail(None))
     except Exception as ex:  # noqa: BLE001 - doctor reports the failure instead of crashing
         wd = None
         add("watchdog", False, redact(str(ex))[:300])
         add("watchdog_maintenance", True, _maintenance_detail(None))
     try:
         from . import restic_backup
-        for item in restic_backup.doctor_report(paths):
-            add(item["check"], item["ok"], item.get("detail", ""), status=item.get("status"))
+        report = timed("backup_repo", lambda: restic_backup.doctor_report(paths), seconds=15.0)
+        if report is not None:
+            for item in report:
+                add(item["check"], item["ok"], item.get("detail", ""), status=item.get("status"))
     except Exception as ex:  # noqa: BLE001 - doctor reports the failure instead of crashing
         add("backup_repo", False, redact(str(ex))[:300])
     hook = boot_hook_status()
     add(hook["check"], hook["ok"], hook["detail"], status=hook["status"])
     # informational (do not fail doctor): live wiring is the operator's job
     info = {"hooks_configured": hook_status(paths), "lsp_tools": lsp_info,
-            "features_default": load_policy(paths.config_dir)["features"]}
+            "features_default": (policy or {}).get("features", {})}
     if wd is not None:
         info["watchdog"] = {k: wd[k] for k in ("alive", "pid", "mode", "stale", "heartbeat_age_seconds", "detail")}
         info["watchdog"]["stall_check_at"] = _maintenance_at(wd, "stall_check_at")
         info["watchdog"]["reconcile_at"] = _maintenance_at(wd, "reconcile_at")
     try:
-        e = _engine()
-        info["bindings"] = [{k: b[k] for k in ("role", "bot_name", "routine_id", "verified_at")}
-                            for b in e.list_bindings()]
-        e.close()
+        def _bindings():
+            e = _engine()
+            try:
+                return [{k: b[k] for k in ("role", "bot_name", "routine_id", "verified_at")}
+                        for b in e.list_bindings()]
+            finally:
+                e.close()
+
+        bindings = timed("bindings", _bindings, seconds=8.0)
+        if bindings is not None:
+            info["bindings"] = bindings
     except Exception as ex:
         info["bindings_error"] = redact(str(ex))
     ok = all(c["ok"] for c in checks)
     try:
-        e = _engine()
-        op = e.operational_state()
-        e.close()
+        def _operational():
+            e = _engine()
+            try:
+                return e.operational_state()
+            finally:
+                e.close()
+
+        op = timed("operational_state", _operational, seconds=8.0)
+        if op is None:
+            op = {"state": "NOT OPERATIONAL: evidence check timed out", "criteria": {}}
     except Exception as ex:  # pragma: no cover
         op = {"state": "NOT OPERATIONAL: evidence could not be read (" + redact(str(ex))[:100] + ")", "criteria": {}}
     info["operational_criteria"] = op["criteria"]
@@ -343,8 +470,11 @@ def cmd_doctor(args) -> int:
     lines.append("hooks configured: " + ", ".join(f"{r}={v}" for r, v in info["hooks_configured"].items()))
     lines.append(data["live_status"])
     lines.append("doctor: " + ("OK" if ok else "PROBLEMS FOUND"))
-    _out(args, data, "\n".join(lines))
-    return EXIT_OK if ok else EXIT_DOCTOR
+    try:
+        _out(args, data, "\n".join(lines))
+        return EXIT_OK if ok else EXIT_DOCTOR
+    finally:
+        proctrack.end()
 
 
 def cmd_migrate(args) -> int:

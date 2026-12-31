@@ -230,16 +230,54 @@ def _is_watchdog_process(pid: int, paths: Paths | None = None) -> bool:
     return home == paths.root.resolve()
 
 
+def _flock_held(path: Path) -> bool | None:
+    """True when another process holds an flock on ``path``.
+
+    Reads ``/proc/locks`` so the probe does not take the lock. ``None`` when that
+    file cannot be read, and the caller falls back to a brief exclusive probe.
+    """
+    try:
+        info = path.stat()
+    except OSError:
+        return False
+    try:
+        text = Path("/proc/locks").read_text()
+    except OSError:
+        return None
+    major = os.major(info.st_dev)
+    minor = os.minor(info.st_dev)
+    inode = info.st_ino
+    for line in text.splitlines():
+        if "FLOCK" not in line:
+            continue
+        for part in line.split():
+            bits = part.split(":")
+            if len(bits) != 3:
+                continue
+            try:
+                if int(bits[0], 16) == major and int(bits[1], 16) == minor and int(bits[2]) == inode:
+                    return True
+            except ValueError:
+                continue
+    return False
+
+
 def _lock_busy(paths: Paths) -> bool:
     path = _lock_path(paths)
     if str(path) in _HELD:
         return True
-    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    held = _flock_held(path)
+    if held is not None:
+        return held
+    if not path.exists():
+        return False
+    fd = os.open(path, os.O_RDWR)
     try:
-        os.fchmod(fd, 0o600)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         return True
+    except OSError:
+        return False
     else:
         fcntl.flock(fd, fcntl.LOCK_UN)
         return False
@@ -254,22 +292,27 @@ class InstanceLock:
         self.paths = paths
         self._fd: int | None = None
 
-    def acquire(self) -> bool:
+    def acquire(self, *, retry_seconds: float = 0.0) -> bool:
         path = _lock_path(self.paths)
         key = str(path)
         if key in _HELD:
             return False
-        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            os.fchmod(fd, 0o600)
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            os.close(fd)
-            return False
-        _write_pid(self.paths, os.getpid())
-        self._fd = fd
-        _HELD[key] = fd
-        return True
+        deadline = time.monotonic() + max(0.0, float(retry_seconds))
+        while True:
+            fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(fd)
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(0.02)
+                continue
+            _write_pid(self.paths, os.getpid())
+            self._fd = fd
+            _HELD[key] = fd
+            return True
 
     def release(self) -> None:
         path = _lock_path(self.paths)
@@ -552,9 +595,23 @@ def ensure_on_invoke(paths: Paths | None = None) -> dict:
                 "error": redact(f"{type(exc).__name__}: {exc}")[:200]}
 
 
+def _runtime_home_missing(paths: Paths) -> bool:
+    """True when OMG_HOME/OMO_HOME (or the resolved root) is not an existing directory."""
+    try:
+        return not paths.root.is_dir()
+    except OSError:
+        return True
+
+
 def _ensure_on_invoke(paths: Paths) -> dict:
     if _autostart_opted_out():
         return {"ok": True, "started": False, "reason": "opt_out"}
+    if _runtime_home_missing(paths):
+        # Autostart is silent: do not create the home, the state tree, or a daemon.
+        if not log.handlers:
+            log.addHandler(logging.NullHandler())
+        log.warning("watchdog autostart skipped; runtime home does not exist: %s", paths.root)
+        return {"ok": True, "started": False, "reason": "missing_home"}
     if _pytest_blocks_autostart(paths):
         return {"ok": True, "started": False, "reason": "test_suite"}
     policy = load_policy(paths.config_dir)
@@ -689,7 +746,14 @@ def _serve_lock(paths: Paths) -> tuple[InstanceLock | None, dict | None]:
             if stop_intended(paths):
                 return None, {"ok": True, "already_running": False, "stopped": True, "pid": None, "ticks": 0}
         lock = InstanceLock(paths)
-        if not lock.acquire():
+        # A live holder means this process lost. Exit immediately instead of
+        # retrying for seconds. Retry only while the lock looks busy but no live
+        # watchdog pid is visible yet, which is the short status-probe race.
+        holder = _read_pid(paths)
+        if holder and _pid_alive(holder) and _is_watchdog_process(holder, paths):
+            log.warning("watchdog already running pid=%s", holder)
+            return None, {"ok": True, "already_running": True, "pid": holder, "ticks": 0}
+        if not lock.acquire(retry_seconds=0.4):
             pid = _read_pid(paths)
             log.warning("watchdog already running pid=%s", pid)
             return None, {"ok": True, "already_running": True, "pid": pid, "ticks": 0}
@@ -760,7 +824,10 @@ def status(paths: Paths | None = None, *, now: float | None = None) -> dict:
     policy = load_policy(paths.config_dir)
     mode = policy["features"]["watchdog"]
     pid = _read_pid(paths)
-    running = _lock_busy(paths) or bool(pid and _pid_alive(pid) and _is_watchdog_process(pid, paths))
+    live_pid = pid if pid and _pid_alive(pid) and _is_watchdog_process(pid, paths) else None
+    # The lock can be held a moment before the daemon rewrites a stale pidfile.
+    # Report that pid only when it names this live watchdog.
+    running = _lock_busy(paths) or bool(live_pid)
     beat = _read_json(heartbeat_path(paths)) if (paths.state_dir / "watchdog").exists() else None
     age = None
     if beat and isinstance(beat.get("unix"), (int, float)):
@@ -777,8 +844,8 @@ def status(paths: Paths | None = None, *, now: float | None = None) -> dict:
     maintenance = beat.get("maintenance") if isinstance(beat, dict) else None
     if not isinstance(maintenance, dict):
         maintenance = None
-    return {"ok": ok, "detail": detail, "alive": bool(running), "pid": pid if running else None,
-            "stale_pidfile": bool(pid) and not running and not (pid and _pid_alive(pid)),
+    return {"ok": ok, "detail": detail, "alive": bool(running), "pid": live_pid,
+            "stale_pidfile": bool(pid) and live_pid is None and not (pid and _pid_alive(pid)),
             "mode": mode, "heartbeat": beat, "heartbeat_age_seconds": age, "stale": stale,
             "maintenance": maintenance}
 
@@ -789,8 +856,18 @@ def start(interval: float | None = None, paths: Paths | None = None) -> dict:
     paths.ensure()
     clear_stop_intent(paths)
     current = status(paths)
-    if current["alive"]:
+    if current["alive"] and current["pid"]:
         return {"ok": True, "started": False, "already_running": True, "pid": current["pid"]}
+    if current["alive"] and not current["pid"]:
+        # Lock held, pidfile not yet rewritten. Wait for the holder instead of spawning.
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            current = status(paths)
+            if current["pid"]:
+                return {"ok": True, "started": False, "already_running": True, "pid": current["pid"]}
+            if not current["alive"]:
+                break
+            time.sleep(0.05)
     # The daemon keeps OMG_RESTIC_PASSWORD. Children it spawns, other than restic, scrub it.
     proc = _spawn(interval, paths)
     deadline = time.time() + 15
@@ -801,7 +878,7 @@ def start(interval: float | None = None, paths: Paths | None = None) -> dict:
                     "already_running": current["pid"] != proc.pid, "pid": current["pid"]}
         if proc.poll() is not None:
             current = status(paths)
-            if current["alive"]:
+            if current["alive"] and current["pid"]:
                 return {"ok": True, "started": False, "already_running": True, "pid": current["pid"]}
             return {"ok": False, "started": False, "already_running": False, "exit_code": proc.returncode,
                     "error": "watchdog exited before it was ready"}

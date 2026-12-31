@@ -1,4 +1,60 @@
 #!/bin/bash
+# Keep a caller-provided interpreter usable after PATH is locked down. Resolve it
+# to an absolute path first: OMG_BOOTSTRAP_PYTHON / OMO_BOOTSTRAP_PYTHON, else
+# python3 from the original PATH. The fixed PATH below still hides the rest of
+# the caller environment from later commands.
+_OMG_ORIG_PATH="${PATH-}"
+
+_omg_abs_exe() {
+  local candidate="$1" resolved=""
+  [ -n "$candidate" ] || return 1
+  case "$candidate" in
+    /*) ;;
+    */*)
+      # Resolve a relative path against the caller cwd. A bare command name has
+      # no slash and is looked up on PATH instead of passed through dirname.
+      resolved="$(cd "$(dirname "$candidate")" 2>/dev/null && pwd)/$(basename "$candidate")"
+      candidate="$resolved"
+      ;;
+    *) return 1 ;;
+  esac
+  if [ -x /usr/bin/readlink ]; then
+    resolved="$(/usr/bin/readlink -f "$candidate" 2>/dev/null || true)"
+    [ -n "$resolved" ] && candidate="$resolved"
+  fi
+  [ -x "$candidate" ] && [ ! -d "$candidate" ] || return 1
+  printf '%s\n' "$candidate"
+}
+
+_omg_which_on_path() {
+  local name="$1" path="$2" dir cand
+  [ -n "$name" ] || return 1
+  case "$name" in
+    /*|*/*) _omg_abs_exe "$name"; return $? ;;
+  esac
+  local IFS=:
+  for dir in $path; do
+    [ -n "$dir" ] || dir="."
+    cand="$dir/$name"
+    if [ -x "$cand" ] && [ ! -d "$cand" ]; then
+      _omg_abs_exe "$cand"
+      return $?
+    fi
+  done
+  return 1
+}
+
+_OMG_EXPLICIT_PY=""
+_omg_explicit="${OMG_BOOTSTRAP_PYTHON:-${OMO_BOOTSTRAP_PYTHON:-}}"
+if [ -n "$_omg_explicit" ]; then
+  _OMG_EXPLICIT_PY="$(_omg_which_on_path "$_omg_explicit" "$_OMG_ORIG_PATH" || true)"
+  if [ -z "$_OMG_EXPLICIT_PY" ]; then
+    echo "OMG_BOOTSTRAP_PYTHON is set but is not an executable interpreter: $_omg_explicit" >&2
+    exit 8
+  fi
+fi
+_OMG_ORIG_PYTHON3="$(_omg_which_on_path python3 "$_OMG_ORIG_PATH" || true)"
+
 PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 # Reproducible install for a fresh clone. Idempotent. Never uses sudo and never installs system packages.
 #
@@ -57,10 +113,27 @@ say() { printf '%s\n' "$*"; }
 bad() { printf 'MISSING: %s\n' "$*" >&2; problems=$((problems + 1)); }
 
 pick_python() {
-  for c in "${OMG_BOOTSTRAP_PYTHON:-${OMO_BOOTSTRAP_PYTHON:-}}" python3.13 python3.12 python3; do
-    [ -n "$c" ] && command -v "$c" >/dev/null 2>&1 || continue
-    if "$c" -P -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)' 2>/dev/null; then
-      command -v "$c"; return 0
+  local c resolved
+  # An explicit interpreter is required to work. Do not fall back from a bad one.
+  if [ -n "$_OMG_EXPLICIT_PY" ]; then
+    if "$_OMG_EXPLICIT_PY" -P -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)' 2>/dev/null; then
+      printf '%s\n' "$_OMG_EXPLICIT_PY"
+      return 0
+    fi
+    echo "OMG_BOOTSTRAP_PYTHON is not Python >= 3.12: $_OMG_EXPLICIT_PY" >&2
+    return 1
+  fi
+  for c in python3.13 python3.12 python3 "$_OMG_ORIG_PYTHON3"; do
+    [ -n "$c" ] || continue
+    if [ -x "$c" ] && [ ! -d "$c" ]; then
+      resolved="$c"
+    else
+      resolved="$(command -v "$c" 2>/dev/null || true)"
+    fi
+    [ -n "$resolved" ] || continue
+    if "$resolved" -P -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)' 2>/dev/null; then
+      printf '%s\n' "$resolved"
+      return 0
     fi
   done
   return 1
@@ -131,12 +204,21 @@ active_release() {
 }
 
 # Drop releases that nothing points at. Never delete the target of .venv.
+# The rollback copy is the newest remaining release that still passes the
+# runtime health check. A release that failed health is never kept as previous.
 gc_releases() {
-  local active previous="" dir
+  local active previous="" dir cand
   rm -f "$ROOT/.venv.switch"
   active="$(active_release)"
   [ -n "$active" ] || return 0
-  previous="$(
+  while IFS= read -r cand; do
+    [ -n "$cand" ] || continue
+    [ "$cand" = "$active" ] && continue
+    if runtime_tree_ok "$cand"; then
+      previous="$cand"
+      break
+    fi
+  done < <(
     {
       if [ -d "$ROOT/.venvs" ]; then
         find "$ROOT/.venvs" -mindepth 1 -maxdepth 1 -type d ! -path "$active" -printf '%T@ %p\n' 2>/dev/null
@@ -144,8 +226,8 @@ gc_releases() {
       if [ -d "$ROOT/.venv.bootstrap-aside" ]; then
         find "$ROOT/.venv.bootstrap-aside" -maxdepth 0 -printf '%T@ %p\n' 2>/dev/null
       fi
-    } | sort -nr | cut -d' ' -f2- | head -n 1
-  )"
+    } | sort -nr | cut -d' ' -f2-
+  )
   if [ -d "$ROOT/.venvs" ]; then
     for dir in "$ROOT/.venvs"/*; do
       [ -d "$dir" ] || continue

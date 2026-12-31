@@ -485,10 +485,11 @@ under `OMG_HOME` (or the checkout when that variable is unset), with timestamps,
 redacted. Concurrent `scripts/bootstrap.sh` runs serialize on `.bootstrap.lock`.
 
 `omg doctor` has a `boot_hook` row. It reads `.bashrc` and `.profile` and does not write them. The row is `PASS`
-when either file has an uncommented command that invokes `scripts/boot-ensure.sh`, and `WARN` when neither does.
-Accepted forms include the documented hook line, `bash` or `sh`, `.` or `source`, an environment prefix, a
-subshell, and `nice`. A comment or an `echo` that only mentions the script does not count. A warning does not
-fail doctor.
+when `.bashrc` invokes `scripts/boot-ensure.sh`, or when `.profile` executes that script. `.profile` is often
+read by `sh` or `dash`, and the hook returns immediately when those shells source it, so a `.profile` line that
+only uses `.` or `source` is `WARN`. Accepted forms include the documented hook line, `bash` or `sh`, an
+environment prefix, a subshell, and `nice`. `.` or `source` counts as `PASS` in `.bashrc`. A comment or an
+`echo` that only mentions the script does not count. A warning does not fail doctor.
 
 `omg doctor` has a `watchdog_maintenance` row with the last stall-check time and the last successful reconcile time
 (`never` until the first one). The row does not by itself fail doctor. The existing `watchdog` row still fails when
@@ -512,12 +513,16 @@ Stall-guard, every tick, records a finding for each of these:
   is not stale. A harness log whose name contains `fixture` or `live` counts when its last result
   token is `TIMEOUT`, even if the body is only that word.
 - a file directly in `state/logs` whose name contains `live` or `fixture`, whose last result token is `TIMEOUT`,
-  and whose recorded time is inside `stall_guard_log_window_seconds` (default one day). The time is a timestamp
-  in the log (a top-level record time, otherwise the latest `created_at`, `updated_at`, `started_at`, or `ts`;
-  `omg test live --json` stores `created_at` on each gate), then a `YYYYMMDD-HHMM` stamp in the filename, read
-  as UTC. If neither parses, the file mtime is the fallback. A parsed time outside the window is not an alert,
-  including when a restore has made the mtime look new. `watchdog.log` and `hook_serve`
-  logs are skipped. A symlink that leaves `state/logs`, or that names `hooks.json`, is not read
+  and whose recorded time is inside `stall_guard_log_window_seconds` (default one day). The time is the latest
+  timestamp in the log (JSON fields such as `created_at`, `updated_at`, `started_at`, or `ts`, including nested
+  ones, and ISO timestamps on plain-text lines; `omg test live --json` stores `created_at` on each gate), then a
+  `YYYYMMDD-HHMM` stamp in the filename, read as UTC. A timestamp later than now is clamped to now. JSON larger
+  than 1 MiB is scanned from the head and the tail so a trailing `created_at` is still found. If no timestamp
+  parses, the file mtime is the fallback only when it is trustworthy: a successful restore writes
+  `state/restore.marker`, and a log whose mtime is not newer than that marker is not alerted on mtime alone.
+  A parsed time outside the window is not an alert, including when a restore has made the mtime look new.
+  `watchdog.log` and `hook_serve` logs are skipped. A symlink that leaves `state/logs`, or that names
+  `hooks.json`, is not read
 
 Reconcile uses `Engine.reconcile` (the same path as `omg reconcile`). It runs when
 `reconcile_interval_seconds` (default 900) have passed since the last successful pass, not on every 60-second tick.

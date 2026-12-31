@@ -2,6 +2,7 @@
 import json
 import os
 import subprocess
+import threading
 import time
 import uuid
 from datetime import UTC, datetime
@@ -451,6 +452,85 @@ def test_status_reports_alive_until_the_heartbeat_is_stale(omg_home):
         lock.release()
 
 
+def test_doctor_timeout_kills_a_hanging_child(omg_home, tmp_path, monkeypatch):
+    """A timed-out doctor check must not leave its subprocess running."""
+    from oh_my_grok import cli
+
+    migrated = _run(["migrate"])
+    assert migrated.returncode == 0, migrated.stderr
+    pidfile = tmp_path / "hang.pid"
+    hang = tmp_path / "hang-restic"
+    hang.write_text(
+        "#!/usr/bin/env python3\n"
+        "import os, time\n"
+        f"open({str(pidfile)!r}, 'w').write(str(os.getpid()))\n"
+        "time.sleep(30)\n"
+    )
+    hang.chmod(0o755)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    policy = Path(os.environ["OMG_CONFIG_DIR"]) / "policy.json"
+    data = json.loads(policy.read_text())
+    data["features"] = {"backup": "on"}
+    data["backup_repo"] = str(repo)
+    policy.write_text(json.dumps(data))
+    monkeypatch.setenv("OMG_RESTIC_BIN", str(hang))
+    real_run = cli._doctor_run
+
+    def _short(deadline, fn, *, seconds=cli._DOCTOR_CHECK_SECONDS):
+        return real_run(deadline, fn, seconds=min(float(seconds), 0.4))
+
+    monkeypatch.setattr(cli, "_doctor_run", _short)
+    args = type("Args", (), {"json": True})()
+    cli.cmd_doctor(args)
+    deadline = time.time() + 3
+    child = None
+    while time.time() < deadline and not pidfile.exists():
+        time.sleep(0.05)
+    assert pidfile.exists(), "hanging restic did not start"
+    child = int(pidfile.read_text())
+    alive = True
+    deadline = time.time() + 3
+    while time.time() < deadline:
+        try:
+            os.kill(child, 0)
+        except OSError:
+            alive = False
+            break
+        time.sleep(0.05)
+    assert alive is False
+
+
+def test_doctor_times_out_a_slow_check_as_warn(omg_home, monkeypatch, capsys):
+    """A hung check must not consume the 90s doctor subprocess budget."""
+    from oh_my_grok import cli, sandbox
+
+    migrated = _run(["migrate"])
+    assert migrated.returncode == 0, migrated.stderr
+
+    def _hang():
+        time.sleep(30)
+        return sandbox.Probe(True, "bwrap", "late")
+
+    monkeypatch.setattr(cli.sandbox, "probe", _hang)
+    real_run = cli._doctor_run
+
+    def _short(deadline, fn, *, seconds=cli._DOCTOR_CHECK_SECONDS):
+        return real_run(deadline, fn, seconds=min(float(seconds), 0.3))
+
+    monkeypatch.setattr(cli, "_doctor_run", _short)
+    started = time.time()
+    args = type("Args", (), {"json": True})()
+    rc = cli.cmd_doctor(args)
+    elapsed = time.time() - started
+    assert elapsed < 20, elapsed
+    assert rc in (0, 8)
+    body = json.loads(capsys.readouterr().out)
+    check = next(c for c in body["checks"] if c["check"] == "candidate_sandbox")
+    assert check["status"] == "WARN" and check["ok"] is True
+    assert "timed out" in check["detail"]
+
+
 def test_doctor_reports_off_stale_and_alive(omg_home):
     migrated = _run(["migrate"])
     assert migrated.returncode == 0, migrated.stderr
@@ -466,20 +546,69 @@ def test_doctor_reports_off_stale_and_alive(omg_home):
     down = json.loads(_run(["doctor", "--json"], {"OMG_WATCHDOG_AUTOSTART": "0"}).stdout)
     check = next(c for c in down["checks"] if c["check"] == "watchdog")
     assert check["ok"] is False and check["detail"] == "stale"
-    assert _run(["doctor", "--json"]).returncode == 8
+    stale = _run(["doctor", "--json"], {"OMG_WATCHDOG_AUTOSTART": "0"})
+    assert stale.returncode == 8
+    assert watchdog.status(get_paths())["alive"] is False
 
     paths = get_paths()
     lock = watchdog.InstanceLock(paths)
     assert lock.acquire()
     try:
         watchdog._write_heartbeat(paths, {"unix": time.time(), "mode": "on", "interval_seconds": 60, "steps": {}})
-        up = _run(["doctor", "--json"])
+        up = _run(["doctor", "--json"], {"OMG_WATCHDOG_AUTOSTART": "0"})
         body = json.loads(up.stdout)
         check = next(c for c in body["checks"] if c["check"] == "watchdog")
         assert up.returncode == 0, [c for c in body["checks"] if not c["ok"]]
         assert check["detail"] == "alive" and body["info"]["watchdog"]["alive"] is True
     finally:
         lock.release()
+        _run(["watchdog", "stop"], {"OMG_WATCHDOG_AUTOSTART": "0"})
+    assert watchdog.status(paths)["alive"] is False
+
+
+def test_losing_daemon_exits_promptly_when_another_holder_owns_the_lock(omg_home):
+    paths = get_paths()
+    paths.ensure()
+    lock = watchdog.InstanceLock(paths)
+    assert lock.acquire()
+    try:
+        started = time.time()
+        held, early = watchdog._serve_lock(paths)
+        elapsed = time.time() - started
+        assert held is None and early is not None and early["already_running"] is True
+        assert elapsed < 1.0, elapsed
+    finally:
+        lock.release()
+
+
+def test_lock_probe_does_not_block_a_starting_daemon(omg_home):
+    """Polling _lock_busy must not steal the instance lock from a daemon acquire."""
+    paths = get_paths()
+    paths.ensure()
+    stop = threading.Event()
+    errors: list[str] = []
+
+    def poll():
+        while not stop.is_set():
+            watchdog._lock_busy(paths)
+
+    pollers = [threading.Thread(target=poll) for _ in range(4)]
+    for thread in pollers:
+        thread.start()
+    try:
+        for _ in range(20):
+            lock = watchdog.InstanceLock(paths)
+            if not lock.acquire(retry_seconds=1.0):
+                errors.append("acquire failed while probes ran")
+                break
+            if not watchdog._lock_busy(paths):
+                errors.append("held lock reported free")
+            lock.release()
+    finally:
+        stop.set()
+        for thread in pollers:
+            thread.join(2)
+    assert errors == []
 
 
 def test_daemon_start_is_idempotent_and_ensure_recovers_a_stale_pidfile(omg_home):
@@ -511,6 +640,7 @@ def test_daemon_start_is_idempotent_and_ensure_recovers_a_stale_pidfile(omg_home
     try:
         recovered = json.loads(_run(["watchdog", "ensure", "--interval", "3600", "--json"]).stdout)
         assert recovered["ok"] is True and recovered["pid"] != 2_100_000_000
+        assert recovered["pid"]
         assert json.loads(watchdog._pid_path(get_paths()).read_text())["pid"] == recovered["pid"]
     finally:
         _run(["watchdog", "stop"])

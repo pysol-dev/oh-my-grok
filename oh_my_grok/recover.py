@@ -16,9 +16,11 @@ files are in place.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
+import signal
 import socket
 import sqlite3
 import stat
@@ -67,6 +69,95 @@ from .restic_backup import (
 
 def _emit(payload: dict[str, Any]) -> None:
     print(json.dumps(payload, indent=2, sort_keys=True))
+
+
+_CHECK_TEMPS: list[Path] = []
+_CHECK_PREV_HANDLERS: dict[int, Any] = {}
+
+
+def _cleanup_check_temps() -> None:
+    while _CHECK_TEMPS:
+        path = _CHECK_TEMPS.pop()
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def _on_check_signal(signum, _frame) -> None:
+    _cleanup_check_temps()
+    previous = _CHECK_PREV_HANDLERS.get(signum, signal.SIG_DFL)
+    try:
+        signal.signal(signum, previous)
+    except (ValueError, OSError):
+        signal.signal(signum, signal.SIG_DFL)
+    os.kill(os.getpid(), signum)
+
+
+def _check_temp_pid(name: str) -> int | None:
+    # omg-check-db-<pid>-<random>
+    parts = name.split("-")
+    for part in parts:
+        if part.isdigit():
+            return int(part)
+    return None
+
+
+def _pid_is_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def sweep_stale_check_temps() -> None:
+    """Remove --check temp dirs whose owner process is gone, including after SIGKILL."""
+    prefixes = ("omg-check-db-", "omg-restore-", "omg-restic-cache-")
+    try:
+        entries = list(Path("/tmp").iterdir())
+    except OSError:
+        return
+    for path in entries:
+        if not path.name.startswith(prefixes):
+            continue
+        try:
+            if path.is_symlink() or not path.is_dir():
+                continue
+            if path.stat().st_uid != os.getuid():
+                continue
+        except OSError:
+            continue
+        pid = _check_temp_pid(path.name)
+        if pid is None or _pid_is_alive(pid):
+            continue
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def _make_check_temp(prefix: str) -> Path:
+    path = Path(tempfile.mkdtemp(prefix=f"{prefix}{os.getpid()}-", dir="/tmp"))
+    _CHECK_TEMPS.append(path)
+    return path
+
+
+@contextlib.contextmanager
+def _check_temp_guard():
+    """Remove /tmp copies if --check is killed by SIGTERM or SIGINT."""
+    armed = False
+    try:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            _CHECK_PREV_HANDLERS[sig] = signal.signal(sig, _on_check_signal)
+        armed = True
+    except ValueError:
+        armed = False
+    try:
+        yield
+    finally:
+        _cleanup_check_temps()
+        if armed:
+            for sig, handler in list(_CHECK_PREV_HANDLERS.items()):
+                try:
+                    signal.signal(sig, handler)
+                except (ValueError, OSError):
+                    pass
+            _CHECK_PREV_HANDLERS.clear()
 
 
 def _copy_tree(src: Path, dest: Path) -> None:
@@ -166,6 +257,9 @@ def apply_snapshot(tree: Path, paths: Paths) -> None:
         db.migrate(conn)
     finally:
         conn.close()
+    marker = paths.state_dir / "restore.marker"
+    marker.write_text(f"{time.time():.6f}\n")
+    os.chmod(marker, 0o600)
 
 
 def _preserve_local_database(paths: Paths, target: Path) -> None:
@@ -344,7 +438,7 @@ def _inspect_home_copy(source: Path) -> tuple[str, list[dict[str, Any]] | None]:
         return "corrupt", None
     if not source.exists():
         return "missing", None
-    temporary = Path(tempfile.mkdtemp(prefix="omg-check-db-", dir="/tmp"))
+    temporary = _make_check_temp("omg-check-db-")
     try:
         dest = temporary / source.name
         for suffix in ("", "-wal", "-shm"):
@@ -359,6 +453,8 @@ def _inspect_home_copy(source: Path) -> tuple[str, list[dict[str, Any]] | None]:
         return inspect_database(dest)
     finally:
         shutil.rmtree(temporary, ignore_errors=True)
+        if temporary in _CHECK_TEMPS:
+            _CHECK_TEMPS.remove(temporary)
 
 
 def _classified_backup_failure(exc: BackupFailed) -> int | None:
@@ -436,18 +532,25 @@ def _run_recover(paths: Paths, conn: sqlite3.Connection | None, *, check: bool, 
         print("backup_repo is empty", file=sys.stderr)
         return EXIT_USAGE
     timeout = _timeout(policy)
+    if check:
+        sweep_stale_check_temps()
     # --check must not create state/backup/operation.lock or any other file in the home.
-    cache_dir = Path(tempfile.mkdtemp(prefix="omg-restic-cache-", dir="/tmp")) if check else None
+    guard = _check_temp_guard() if check else contextlib.nullcontext()
+    cache_dir = None
     try:
-        if cache_dir is None:
-            return _recover_holding_lock(paths, conn, repo, password, timeout, check=check, runner=runner,
-                                         now=now, hostname=hostname, pid_alive_fn=pid_alive_fn, create_lock=True)
-        with external_cache(cache_dir):
-            return _recover_holding_lock(paths, conn, repo, password, timeout, check=check, runner=runner,
-                                         now=now, hostname=hostname, pid_alive_fn=pid_alive_fn, create_lock=False)
+        with guard:
+            cache_dir = _make_check_temp("omg-restic-cache-") if check else None
+            if cache_dir is None:
+                return _recover_holding_lock(paths, conn, repo, password, timeout, check=check, runner=runner,
+                                             now=now, hostname=hostname, pid_alive_fn=pid_alive_fn, create_lock=True)
+            with external_cache(cache_dir):
+                return _recover_holding_lock(paths, conn, repo, password, timeout, check=check, runner=runner,
+                                             now=now, hostname=hostname, pid_alive_fn=pid_alive_fn, create_lock=False)
     finally:
         if cache_dir is not None:
             shutil.rmtree(cache_dir, ignore_errors=True)
+            if cache_dir in _CHECK_TEMPS:
+                _CHECK_TEMPS.remove(cache_dir)
 
 
 def _recover_holding_lock(paths, conn, repo, password, timeout, *, check, runner, now, hostname,
@@ -475,7 +578,7 @@ def _recover_locked(paths, repo, password, timeout, *, check, runner, now, hostn
         return EXIT_VERIFY
     if stopped is not None:
         return stopped
-    staging = Path(tempfile.mkdtemp(prefix="omg-restore-", dir="/tmp"))
+    staging = _make_check_temp("omg-restore-") if check else Path(tempfile.mkdtemp(prefix="omg-restore-", dir="/tmp"))
     try:
         listed = call_restic(paths, repo, ["snapshots", "--json"], password=password, timeout=timeout, runner=runner)
         if listed.returncode == 12:
@@ -506,6 +609,8 @@ def _recover_locked(paths, repo, password, timeout, *, check, runner, now, hostn
         return recover_from_tree(paths, root, check=check)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
+        if staging in _CHECK_TEMPS:
+            _CHECK_TEMPS.remove(staging)
         register_secret(password)
 
 

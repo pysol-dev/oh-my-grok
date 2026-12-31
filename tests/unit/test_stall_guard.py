@@ -619,3 +619,163 @@ def test_delivered_mtime_stamp_is_not_resent_for_the_same_recorded_time(omg_home
         assert transport.bodies[0]["log"] == name
     finally:
         engine.close()
+
+
+def test_plain_text_log_line_timestamp_beats_fresh_mtime(omg_home):
+    transport, engine = _open_guard()
+    try:
+        old = datetime.fromtimestamp(NOW - 30 * 3600, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        _plant("live-plain.log", f"{old} TIMEOUT\n", NOW)
+        watchdog.tick(engine, now=NOW)
+        assert transport.n == 0
+    finally:
+        engine.close()
+
+
+def test_restore_marker_blocks_mtime_only_alert_after_restore(omg_home):
+    transport, engine = _open_guard()
+    try:
+        path = _plant("fixture-plain.log", "TIMEOUT\n", NOW)
+        marker = get_paths().state_dir / "restore.marker"
+        marker.write_text(f"{NOW:.6f}\n")
+        os.utime(path, (NOW, NOW))
+        watchdog.tick(engine, now=NOW)
+        assert transport.n == 0
+    finally:
+        engine.close()
+
+
+def test_newer_nested_created_at_beats_an_old_top_level_record_key(omg_home):
+    transport, engine = _open_guard()
+    try:
+        old = datetime.fromtimestamp(NOW - 30 * 3600, UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        recent = datetime.fromtimestamp(NOW - 60, UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        body = json.loads(_harness_body(created_at=recent))
+        body["recorded_at"] = old
+        name = "live-fixture-nested.json"
+        _plant(name, json.dumps(body), NOW)
+        watchdog.tick(engine, now=NOW)
+        assert transport.n == 1
+        assert transport.bodies[0]["log"] == name
+    finally:
+        engine.close()
+
+
+def test_future_timestamp_is_clamped_and_does_not_stay_in_window(omg_home):
+    transport, engine = _open_guard()
+    try:
+        future = datetime.fromtimestamp(NOW + 3600, UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        name = "live-fixture-future.json"
+        body = _harness_body(created_at=future)
+        _plant(name, body, NOW)
+        recorded = stall_guard._recorded_clock(name, body)
+        assert recorded is not None and abs(recorded.timestamp() - (NOW + 3600)) < 1
+        clamped = stall_guard._clamp_clock(recorded, NOW)
+        assert abs(clamped.timestamp() - NOW) < 1
+        watchdog.tick(engine, now=NOW)
+        assert transport.n == 1
+    finally:
+        engine.close()
+
+
+def test_future_timestamp_alerts_once_across_ticks(omg_home):
+    """A future TIMEOUT timestamp must keep one dedupe key, so later ticks do not re-alert."""
+    transport, engine = _open_guard()
+    try:
+        future = datetime.fromtimestamp(NOW + 3600, UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        name = "live-fixture-future-dedupe.json"
+        _plant(name, _harness_body(created_at=future), NOW)
+        watchdog.tick(engine, now=NOW)
+        watchdog.tick(engine, now=NOW + 30)
+        watchdog.tick(engine, now=NOW + 90)
+        assert transport.n == 1
+        rows = [row for row in _rows(engine.conn) if row.get("log") == name]
+        assert rows and rows[-1]["state"].startswith(f"{name}:recorded:")
+        assert stall_guard._clock_token(
+            datetime.fromtimestamp(NOW + 3600, UTC)) in rows[-1]["state"]
+    finally:
+        engine.close()
+
+
+def test_previous_skips_a_malformed_stall_event(omg_home):
+    _policy({"watchdog": "on"})
+    engine = Engine()
+    try:
+        engine.conn.execute(
+            "INSERT INTO events(ts,kind,actor,data_json) VALUES (?,?,?,?)",
+            (_iso(NOW), "stall_guard", "watchdog", "not-json"))
+        engine.conn.execute(
+            "INSERT INTO events(ts,kind,actor,data_json) VALUES (?,?,?,?)",
+            (_iso(NOW), "stall_guard", "watchdog", json.dumps({
+                "identity": "awaiting_resume:ok",
+                "state": "kept",
+                "delivered": True,
+            })))
+        found = stall_guard._previous(engine, "awaiting_resume:ok")
+        assert found is not None and found["state"] == "kept"
+        assert stall_guard._previous(engine, "missing") is None
+    finally:
+        engine.close()
+
+
+def test_previous_reads_only_the_latest_row_for_that_identity(omg_home):
+    """_previous must not load every stall_guard event to find one identity."""
+    _policy({"watchdog": "on"})
+    engine = Engine()
+    try:
+        for index in range(40):
+            engine.conn.execute(
+                "INSERT INTO events(ts,kind,actor,data_json) VALUES (?,?,?,?)",
+                (_iso(NOW), "stall_guard", "watchdog", json.dumps({
+                    "identity": f"other:{index}",
+                    "state": "old",
+                    "delivered": True,
+                })))
+        engine.conn.execute(
+            "INSERT INTO events(ts,kind,actor,data_json) VALUES (?,?,?,?)",
+            (_iso(NOW), "stall_guard", "watchdog", json.dumps({
+                "identity": "awaiting_resume:target",
+                "state": "first",
+                "delivered": False,
+            })))
+        engine.conn.execute(
+            "INSERT INTO events(ts,kind,actor,data_json) VALUES (?,?,?,?)",
+            (_iso(NOW), "stall_guard", "watchdog", json.dumps({
+                "identity": "awaiting_resume:target",
+                "state": "latest",
+                "delivered": True,
+            })))
+        seen = []
+        real_one = engine._one
+
+        def _spy(sql, args=()):
+            seen.append(sql)
+            return real_one(sql, args)
+
+        engine._one = _spy
+        found = stall_guard._previous(engine, "awaiting_resume:target")
+        assert found is not None and found["state"] == "latest" and found["delivered"] is True
+        assert seen and "LIMIT 1" in seen[0]
+        assert "json_extract" in seen[0]
+        assert stall_guard._previous(engine, "missing") is None
+    finally:
+        engine.close()
+
+
+def test_large_json_tail_created_at_is_read(omg_home):
+    transport, engine = _open_guard()
+    try:
+        recent = datetime.fromtimestamp(NOW - 60, UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        padding = "x" * (1_048_576 + 100)
+        body = {
+            "blob": padding,
+            "gates": [{"created_at": recent}],
+            "result": "TIMEOUT",
+        }
+        name = "live-fixture-large.json"
+        _plant(name, json.dumps(body), NOW - 86401)
+        watchdog.tick(engine, now=NOW)
+        assert transport.n == 1
+        assert transport.bodies[0]["log"] == name
+    finally:
+        engine.close()

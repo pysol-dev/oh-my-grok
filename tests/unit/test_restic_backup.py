@@ -1458,6 +1458,19 @@ def test_cache_password_is_not_an_argument_and_a_built_value_exits_17(omg_home, 
     assert exc.value.exit_code != 12
 
 
+def test_backup_run_without_a_repo_does_not_create_the_operation_lock(omg_home, monkeypatch):
+    monkeypatch.setenv("OMG_RESTIC_PASSWORD", PASSWORD)
+    _policy(None, features={"backup": "on"})
+    engine = Engine()
+    try:
+        with pytest.raises(BackupFailed) as exc:
+            restic_backup.run_backup(engine.conn, engine.paths, force=True)
+        assert exc.value.reason == "repo_unset"
+    finally:
+        engine.close()
+    assert not (get_paths().state_dir / "backup" / "operation.lock").exists()
+
+
 def test_backup_off_does_not_create_the_operation_lock(omg_home, tmp_path, monkeypatch):
     monkeypatch.setenv("OMG_RESTIC_PASSWORD", PASSWORD)
     _policy(None, features={"backup": "off"})
@@ -1617,6 +1630,74 @@ def _home_files(root: Path) -> dict[str, bytes]:
     return found
 
 
+def test_check_sweeps_tmp_copies_left_by_a_dead_owner(omg_home, tmp_path, monkeypatch):
+    """A SIGKILL cannot run cleanup, so the next --check removes that owner's temp dirs."""
+    from oh_my_grok import recover
+
+    dead = tmp_path / "dead-owner"
+    # PID 2**22 is above pid_max on this host only if pid_max is smaller; use a guaranteed-dead pid.
+    stale = Path("/tmp") / "omg-check-db-999999991-stale"
+    if stale.exists():
+        import shutil
+        shutil.rmtree(stale)
+    stale.mkdir()
+    (stale / "marker").write_text("left by kill\n")
+    recover.sweep_stale_check_temps()
+    assert not stale.exists()
+    live = Path("/tmp") / f"omg-check-db-{os.getpid()}-live"
+    live.mkdir()
+    try:
+        recover.sweep_stale_check_temps()
+        assert live.is_dir()
+    finally:
+        import shutil
+        shutil.rmtree(live, ignore_errors=True)
+    del dead
+
+
+def test_check_sigterm_removes_tmp_copies(omg_home, tmp_path, monkeypatch):
+    """SIGTERM during recover --check must not leave omg temp directories in /tmp."""
+    import signal
+    import subprocess
+    import sys
+
+    monkeypatch.setenv("OMG_RESTIC_PASSWORD", PASSWORD)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "config").write_text("{}\n")
+    _policy(repo, features={"backup": "off"})
+    engine = Engine()
+    engine.close()
+    hang = tmp_path / "hang-restic"
+    hang.write_text("#!/usr/bin/env python3\nimport time\ntime.sleep(30)\n")
+    hang.chmod(0o755)
+    env = os.environ.copy()
+    env["OMG_RESTIC_BIN"] = str(hang)
+    env["OMG_RESTIC_PASSWORD"] = PASSWORD
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[2])
+    before = set(Path("/tmp").glob("omg-check-db-*")) | set(Path("/tmp").glob("omg-restore-*")) | set(
+        Path("/tmp").glob("omg-restic-cache-*"))
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "oh_my_grok.recover", "--check"],
+        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    deadline = time.time() + 10
+    created = set()
+    while time.time() < deadline:
+        created = (set(Path("/tmp").glob("omg-check-db-*")) | set(Path("/tmp").glob("omg-restore-*"))
+                   | set(Path("/tmp").glob("omg-restic-cache-*"))) - before
+        if created:
+            break
+        if proc.poll() is not None:
+            break
+        time.sleep(0.05)
+    assert created, "recover --check did not create a /tmp copy before SIGTERM"
+    proc.send_signal(signal.SIGTERM)
+    proc.wait(timeout=10)
+    leftover = (set(Path("/tmp").glob("omg-check-db-*")) | set(Path("/tmp").glob("omg-restore-*"))
+                | set(Path("/tmp").glob("omg-restic-cache-*"))) - before
+    assert leftover == set(), leftover
+
+
 def test_check_does_not_create_sqlite_sidecars(omg_home, tmp_path, monkeypatch):
     monkeypatch.setenv("OMG_RESTIC_PASSWORD", PASSWORD)
     repo = tmp_path / "repo"
@@ -1718,6 +1799,31 @@ def _secret_staging(paths: Paths) -> Path:
     (nested / "hooks.json").write_bytes(HOOKS)
     os.chmod(root, 0o700)
     return root
+
+
+def test_staging_cleanup_holds_the_operation_lock(omg_home, tmp_path, monkeypatch):
+    """Cleanup must not delete staging unless it holds the operation lock."""
+    import fcntl
+    monkeypatch.delenv("OMG_RESTIC_PASSWORD", raising=False)
+    _policy(None, features={"backup": "on"})
+    paths = get_paths()
+    root = _secret_staging(paths)
+    lock_path = paths.state_dir / "backup" / "operation.lock"
+    assert not lock_path.exists()
+    assert restic_backup.reap_stale_staging(paths) is True
+    assert not root.exists()
+    assert lock_path.exists()
+    root = _secret_staging(paths)
+    fd = os.open(lock_path, os.O_RDWR)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    try:
+        assert restic_backup.reap_stale_staging(paths) is False
+        assert root.is_dir()
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+        import shutil
+        shutil.rmtree(root, ignore_errors=True)
 
 
 def test_stale_private_staging_is_removed_and_a_locked_one_is_kept(omg_home, tmp_path, monkeypatch):

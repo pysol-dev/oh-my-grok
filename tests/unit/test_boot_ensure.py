@@ -98,6 +98,37 @@ def _fake_checkout(tmp_path: Path, *, bootstrap_sleep: float = 0.0, venv: str = 
     return checkout
 
 
+def test_detach_ignores_env_and_setsid_from_the_caller_path(omg_home, tmp_path):
+    """Inherited PATH must not supply env or setsid; those come from the safe PATH."""
+    checkout = _fake_checkout(tmp_path, venv="ok")
+    stub = tmp_path / "hostile-bin"
+    stub.mkdir()
+    marker = tmp_path / "hostile-invoked"
+    for name in ("env", "setsid"):
+        fake = stub / name
+        fake.write_text(
+            "#!/usr/bin/env bash\n"
+            f"printf '%s\\n' {name!r} >> {str(marker)!r}\n"
+            "exit 1\n"
+        )
+        fake.chmod(0o755)
+    env = os.environ.copy()
+    env["OMG_HOME"] = str(omg_home)
+    env["PATH"] = str(stub) + os.pathsep + env.get("PATH", "")
+    env.pop("OMG_BOOT_ENSURE_FOREGROUND", None)
+    env.pop("OMG_BOOT_ENSURE_WORKER", None)
+    result = subprocess.run(
+        [str(checkout / "scripts" / "boot-ensure.sh")],
+        capture_output=True, text=True, env=env, timeout=10, check=False)
+    assert result.returncode == 0
+    assert result.stdout == "" and result.stderr == ""
+    _wait_log(omg_home, "boot-ensure done", timeout=10)
+    assert not marker.exists()
+    text = (checkout / "scripts" / "boot-ensure.sh").read_text()
+    assert "/usr/bin/setsid" in text or "_boot_ensure_setsid" in text
+    assert "command -v setsid" not in text
+
+
 def test_parent_returns_immediately_and_prints_nothing(omg_home, tmp_path):
     checkout = _fake_checkout(tmp_path, bootstrap_sleep=2.0, venv="missing")
     started = time.time()
@@ -459,6 +490,40 @@ def test_dangling_venv_symlink_restores_the_aside_directory(tmp_path):
     assert (repo / ".venv" / "keep-me").read_text() == "aside\n"
 
 
+def test_gc_does_not_keep_a_failed_release_as_previous(tmp_path):
+    """After rollback and a successful retry, GC keeps the last healthy copy."""
+    repo = _temp_runtime_repo(tmp_path)
+    marker = repo / ".venv" / "keep-me"
+    marker.write_text("healthy\n")
+    _break_venv_python(repo)
+    rebuilt = subprocess.run(
+        [str(repo / "scripts" / "bootstrap.sh"), "--no-tools"],
+        capture_output=True, text=True, timeout=180, check=False)
+    assert rebuilt.returncode == 0, rebuilt.stderr
+    active = (repo / ".venv").resolve()
+    healthy_previous = repo / ".venvs" / "last-healthy"
+    shutil.copytree(active, healthy_previous, symlinks=True)
+    (healthy_previous / "keep-me").write_text("healthy\n")
+    failed = repo / ".venvs" / "failed-release"
+    failed.mkdir()
+    (failed / "bin").mkdir()
+    broken = failed / "bin" / "python"
+    broken.write_text("#!/usr/bin/env bash\nexit 1\n")
+    broken.chmod(0o755)
+    os.utime(failed, None)
+    again = subprocess.run(
+        [str(repo / "scripts" / "bootstrap.sh"), "--no-tools"],
+        capture_output=True, text=True, timeout=180, check=False)
+    assert again.returncode == 0, again.stderr
+    assert not failed.exists()
+    assert healthy_previous.is_dir()
+    assert (healthy_previous / "keep-me").read_text() == "healthy\n"
+    kept = [path for path in (repo / ".venvs").iterdir() if path.is_dir()]
+    assert (repo / ".venv").resolve() in kept
+    assert healthy_previous in kept
+    assert len(kept) == 2
+
+
 def test_gc_keeps_previous_release_when_the_checkout_path_has_spaces(tmp_path):
     parent = tmp_path / "my repo"
     parent.mkdir()
@@ -470,7 +535,7 @@ def test_gc_keeps_previous_release_when_the_checkout_path_has_spaces(tmp_path):
     assert first.returncode == 0, first.stderr
     active = (repo / ".venv").resolve()
     previous = repo / ".venvs" / "previous-release"
-    previous.mkdir()
+    shutil.copytree(active, previous, symlinks=True)
     (previous / "keep").write_text("previous\n")
     _break_venv_python(repo)
     second = subprocess.run(
@@ -800,6 +865,17 @@ def test_boot_hook_status_reads_dotfiles_and_does_not_write(tmp_path):
     bashrc.write_text(HOOK_LINE + "\n")
     present = boot_hook_status(tmp_path)
     assert present["status"] == "PASS" and ".bashrc" in present["detail"]
+    bashrc.write_text("# empty\n")
+    profile.write_text(". /opt/omg/scripts/boot-ensure.sh\n")
+    sourced_profile = boot_hook_status(tmp_path)
+    assert sourced_profile["status"] == "WARN"
+    assert "sh/dash" in sourced_profile["detail"]
+    profile.write_text("source /opt/omg/scripts/boot-ensure.sh\n")
+    assert boot_hook_status(tmp_path)["status"] == "WARN"
+    profile.write_text(HOOK_LINE + "\n")
+    assert boot_hook_status(tmp_path)["status"] == "PASS"
+    bashrc.write_text(HOOK_LINE + "\n")
+    profile.write_text(before[1])
     after = (bashrc.read_text(), profile.read_text())
     assert after[1] == before[1]
     assert bashrc.read_text() == HOOK_LINE + "\n"
@@ -848,6 +924,107 @@ def test_missing_flock_logs_one_line_and_stays_silent(omg_home, tmp_path):
     assert result.stdout == "" and result.stderr == ""
     log = (omg_home / "state" / "logs" / "boot-ensure.log").read_text()
     assert log.count("flock unavailable") == 1
+
+
+def _wrapper_python(directory: Path, marker: Path, name: str = "python3") -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    wrapper = directory / name
+    real = Path(sys.executable).resolve()
+    wrapper.write_text(
+        "#!/usr/bin/env bash\n"
+        f"printf 'used\\n' >> {str(marker)!r}\n"
+        f"exec {str(real)!r} \"$@\"\n"
+    )
+    wrapper.chmod(0o755)
+    return wrapper
+
+
+def test_bootstrap_uses_an_explicit_interpreter_from_the_original_path(tmp_path):
+    """A name that exists only on the caller PATH must still run after PATH is locked down."""
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    shutil.copy(ROOT / "scripts" / "bootstrap.sh", repo / "scripts" / "bootstrap.sh")
+    shutil.copy(ROOT / "scripts" / "runtime_venv_health.py", repo / "scripts" / "runtime_venv_health.py")
+    shutil.copy(ROOT / "requirements.lock", repo / "requirements.lock")
+    shutil.copytree(ROOT / "oh_my_grok", repo / "oh_my_grok", ignore=shutil.ignore_patterns("__pycache__"))
+    marker = tmp_path / "explicit.used"
+    bindir = tmp_path / "custom-bin"
+    _wrapper_python(bindir, marker, "omg-custom-python")
+    env = os.environ.copy()
+    env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
+    env["OMG_BOOTSTRAP_PYTHON"] = "omg-custom-python"
+    result = subprocess.run(
+        [str(repo / "scripts" / "bootstrap.sh"), "--check", "--no-tools"],
+        capture_output=True, text=True, timeout=60, check=False, env=env)
+    assert result.returncode in (0, 8), result.stderr
+    assert marker.is_file() and "used" in marker.read_text()
+
+
+def test_bootstrap_rejects_a_bad_explicit_interpreter(tmp_path):
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    shutil.copy(ROOT / "scripts" / "bootstrap.sh", repo / "scripts" / "bootstrap.sh")
+    env = os.environ.copy()
+    env["OMG_BOOTSTRAP_PYTHON"] = str(tmp_path / "missing-python")
+    result = subprocess.run(
+        [str(repo / "scripts" / "bootstrap.sh"), "--check", "--no-tools"],
+        capture_output=True, text=True, timeout=30, check=False, env=env)
+    assert result.returncode == 8
+    assert "OMG_BOOTSTRAP_PYTHON" in result.stderr
+    assert "missing-python" in result.stderr
+
+
+def test_bootstrap_resolves_a_relative_explicit_interpreter(tmp_path):
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    shutil.copy(ROOT / "scripts" / "bootstrap.sh", repo / "scripts" / "bootstrap.sh")
+    shutil.copy(ROOT / "scripts" / "runtime_venv_health.py", repo / "scripts" / "runtime_venv_health.py")
+    shutil.copy(ROOT / "requirements.lock", repo / "requirements.lock")
+    shutil.copytree(ROOT / "oh_my_grok", repo / "oh_my_grok", ignore=shutil.ignore_patterns("__pycache__"))
+    marker = tmp_path / "relative.used"
+    bindir = tmp_path / "rel-bin"
+    _wrapper_python(bindir, marker, "python3")
+    env = os.environ.copy()
+    env["OMG_BOOTSTRAP_PYTHON"] = "rel-bin/python3"
+    result = subprocess.run(
+        [str(repo / "scripts" / "bootstrap.sh"), "--check", "--no-tools"],
+        capture_output=True, text=True, timeout=60, check=False, env=env, cwd=str(tmp_path))
+    assert result.returncode in (0, 8), result.stderr
+    assert marker.is_file() and "used" in marker.read_text()
+
+
+def test_bootstrap_falls_back_to_python3_from_the_original_path(tmp_path):
+    """When the fixed PATH has no python3, use the absolute python3 from the caller PATH."""
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    source = (ROOT / "scripts" / "bootstrap.sh").read_text()
+    locked = 'PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"'
+    assert locked in source
+    safe = tmp_path / "safe-bin"
+    safe.mkdir()
+    for name in ("bash", "flock", "readlink", "dirname", "sha256sum", "awk", "head", "sort",
+                 "cut", "find", "date", "mkdir", "chmod", "cp", "mv", "rm", "ln", "cat",
+                 "sleep", "tr", "wc", "touch"):
+        src = shutil.which(name)
+        if src:
+            os.symlink(src, safe / name)
+    (repo / "scripts" / "bootstrap.sh").write_text(source.replace(locked, f'PATH="{safe}"'))
+    os.chmod(repo / "scripts" / "bootstrap.sh", 0o755)
+    shutil.copy(ROOT / "scripts" / "runtime_venv_health.py", repo / "scripts" / "runtime_venv_health.py")
+    shutil.copy(ROOT / "requirements.lock", repo / "requirements.lock")
+    shutil.copytree(ROOT / "oh_my_grok", repo / "oh_my_grok", ignore=shutil.ignore_patterns("__pycache__"))
+    marker = tmp_path / "fallback.used"
+    bindir = tmp_path / "orig-bin"
+    _wrapper_python(bindir, marker, "python3")
+    env = os.environ.copy()
+    env["PATH"] = str(bindir)
+    env.pop("OMG_BOOTSTRAP_PYTHON", None)
+    env.pop("OMO_BOOTSTRAP_PYTHON", None)
+    result = subprocess.run(
+        [str(repo / "scripts" / "bootstrap.sh"), "--check", "--no-tools"],
+        capture_output=True, text=True, timeout=60, check=False, env=env)
+    assert "need Python" not in result.stderr
+    assert marker.is_file() and "used" in marker.read_text()
 
 
 def test_bootstrap_lock_serializes_concurrent_check(tmp_path):

@@ -35,6 +35,21 @@ class _Proc:
         self.pid = 424242
 
 
+def test_missing_omg_home_does_not_create_or_start(tmp_path, monkeypatch):
+    missing = tmp_path / "deleted-home"
+    monkeypatch.setenv("OMG_HOME", str(missing))
+    monkeypatch.setenv("OMG_CONFIG_DIR", str(tmp_path / "config"))
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config" / "policy.json").write_text(json.dumps({"features": {"watchdog": "on"}}))
+    spawned = []
+    monkeypatch.setattr(watchdog.subprocess, "Popen", lambda *a, **k: spawned.append(1) or _Proc())
+    monkeypatch.setattr(watchdog, "_pytest_blocks_autostart", lambda paths: False)
+    result = watchdog.ensure_on_invoke()
+    assert result["started"] is False and result["reason"] == "missing_home"
+    assert spawned == []
+    assert not missing.exists()
+
+
 def test_off_opt_out_and_stop_marker_do_not_spawn(omg_home, monkeypatch):
     spawned = []
     monkeypatch.setattr(watchdog.subprocess, "Popen", lambda *a, **k: spawned.append(1) or _Proc())
@@ -183,10 +198,10 @@ def test_stop_observes_a_spawned_child_that_is_taking_the_instance_lock(omg_home
     release = threading.Event()
     real_acquire = watchdog.InstanceLock.acquire
 
-    def slow_acquire(self):
+    def slow_acquire(self, *, retry_seconds=0.0):
         entered.set()
         assert release.wait(2)
-        return real_acquire(self)
+        return real_acquire(self, retry_seconds=retry_seconds)
 
     killed = []
     monkeypatch.setattr(watchdog.InstanceLock, "acquire", slow_acquire)
