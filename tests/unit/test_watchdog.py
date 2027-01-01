@@ -1,6 +1,7 @@
 """Host watchdog: loop isolation, single instance, stall wakes, redaction, doctor."""
 import json
 import os
+import signal
 import subprocess
 import threading
 import time
@@ -452,6 +453,420 @@ def test_status_reports_alive_until_the_heartbeat_is_stale(omg_home):
         lock.release()
 
 
+def test_refusal_is_cleared_when_the_timed_out_worker_exits_before_refuse(monkeypatch):
+    """A worker that exits before refusal is recorded must not poison the next check."""
+    from oh_my_grok import cli, proctrack
+
+    real_refuse = proctrack.refuse_thread
+
+    def refuse_after_exit(thread_id):
+        deadline = time.time() + 2
+        while time.time() < deadline:
+            alive = any(t.ident == thread_id and t.is_alive() for t in threading.enumerate())
+            if not alive:
+                break
+            time.sleep(0.01)
+        real_refuse(thread_id)
+
+    monkeypatch.setattr(proctrack, "refuse_thread", refuse_after_exit)
+    proctrack.begin()
+    try:
+        try:
+            cli._doctor_run(time.monotonic() + 5, lambda: time.sleep(0.35), seconds=0.2)
+        except cli._DoctorCheckTimeout:
+            pass
+        else:
+            raise AssertionError("first check should have timed out")
+        done = cli._doctor_run(
+            time.monotonic() + 5,
+            lambda: proctrack.run(["/bin/true"], timeout=2),
+            seconds=2)
+        assert done.returncode == 0
+    finally:
+        proctrack.end()
+
+
+def test_abandoned_worker_post_spawn_kill_does_not_refuse_later_checks(monkeypatch):
+    """A timed-out worker that spawns late must not refuse the rest of doctor."""
+    from oh_my_grok import cli, proctrack, restic_backup
+
+    hold = threading.Event()
+    entered = threading.Event()
+    real_popen = restic_backup.subprocess.Popen
+    delayed = {"done": False}
+
+    def gated_popen(*args, **kwargs):
+        if not delayed["done"]:
+            delayed["done"] = True
+            entered.set()
+            hold.wait(3)
+        return real_popen(*args, **kwargs)
+
+    monkeypatch.setattr(restic_backup.subprocess, "Popen", gated_popen)
+    proctrack.begin()
+    try:
+        def late_spawn():
+            restic_backup._stream(["/bin/sleep", "30"], os.environ.copy(), 5)
+
+        try:
+            cli._doctor_run(time.monotonic() + 5, late_spawn, seconds=0.2)
+        except cli._DoctorCheckTimeout:
+            pass
+        else:
+            raise AssertionError("first check should have timed out")
+        assert entered.wait(2)
+        spawned = cli._doctor_run(
+            time.monotonic() + 5,
+            lambda: proctrack.run(["/bin/true"], timeout=2),
+            seconds=2)
+        assert spawned.returncode == 0
+        hold.set()
+        time.sleep(0.3)
+        later = cli._doctor_run(
+            time.monotonic() + 5,
+            lambda: proctrack.run(["/bin/true"], timeout=2),
+            seconds=2)
+        assert later.returncode == 0
+        assert proctrack._refuse is False
+    finally:
+        hold.set()
+        proctrack.end()
+
+
+def test_later_doctor_check_spawns_after_an_earlier_timeout():
+    """A timed-out check must not refuse spawns from the next check."""
+    from oh_my_grok import cli, proctrack
+
+    release = threading.Event()
+    refused = []
+
+    def first():
+        release.wait(3)
+        try:
+            proctrack.run(["/bin/true"], timeout=1)
+            refused.append("spawned")
+        except subprocess.TimeoutExpired:
+            refused.append("refused")
+
+    proctrack.begin()
+    try:
+        try:
+            cli._doctor_run(time.monotonic() + 5, first, seconds=0.2)
+        except cli._DoctorCheckTimeout:
+            pass
+        else:
+            raise AssertionError("first check should have timed out")
+        done = proctrack.run(["/bin/true"], timeout=2)
+        assert done.returncode == 0
+        release.set()
+        deadline = time.time() + 2
+        while time.time() < deadline and not refused:
+            time.sleep(0.05)
+        assert refused == ["refused"]
+    finally:
+        release.set()
+        proctrack.end()
+
+
+def test_empty_process_group_is_dropped_and_not_signaled_again(monkeypatch):
+    """ESRCH means the group is empty. A dropped record is not signaled again."""
+    from oh_my_grok import proctrack
+
+    proc = subprocess.Popen(["/bin/true"], start_new_session=True)
+    proc.wait(timeout=5)
+    calls = []
+    real_killpg = os.killpg
+
+    def counting(pgid, sig):
+        calls.append((pgid, sig))
+        return real_killpg(pgid, sig)
+
+    monkeypatch.setattr(proctrack.os, "killpg", counting)
+    proctrack.begin()
+    try:
+        proctrack.register(proc)
+        proctrack.kill_all()
+        assert proctrack._children == []
+        first = len(calls)
+        assert first >= 1
+        proctrack.kill_all()
+        assert len(calls) == first
+    finally:
+        proctrack.end()
+
+
+def test_finished_doctor_child_is_unrecorded_before_cleanup():
+    """A normally finished child must not stay recorded for a later killpg."""
+    from oh_my_grok import proctrack
+
+    proctrack.begin()
+    try:
+        done = proctrack.run(["/bin/true"], timeout=2)
+        assert done.returncode == 0
+        assert proctrack._children == []
+        proctrack.kill_all()
+    finally:
+        proctrack.end()
+
+
+def test_signal_kill_sees_groups_until_timeout_cleanup_finishes(monkeypatch):
+    """A signal during kill_all must still see the groups being killed."""
+    from oh_my_grok import proctrack
+
+    proc = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    proctrack.begin()
+    proctrack.register(proc)
+    entered = threading.Event()
+    release = threading.Event()
+    real_kill = proctrack._kill_group
+
+    def slow_kill(child, pgid=None):
+        entered.set()
+        release.wait(2)
+        real_kill(child, pgid)
+
+    monkeypatch.setattr(proctrack, "_kill_group", slow_kill)
+    worker = threading.Thread(target=proctrack.kill_all)
+    worker.start()
+    try:
+        assert entered.wait(2)
+        proctrack.kill_recorded()
+        deadline = time.time() + 2
+        while time.time() < deadline and proc.poll() is None:
+            time.sleep(0.05)
+        assert proc.poll() is not None
+    finally:
+        release.set()
+        worker.join(timeout=3)
+        proctrack.end()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=2)
+
+
+def test_abandoned_doctor_worker_keeps_the_deadline_expired():
+    """The next check starts clean. The abandoned worker itself stays refused."""
+    from oh_my_grok import cli, proctrack
+
+    proctrack.begin()
+    try:
+        try:
+            cli._doctor_run(time.monotonic() + 5, lambda: time.sleep(2), seconds=0.2)
+        except cli._DoctorCheckTimeout:
+            pass
+        else:
+            raise AssertionError("check should have timed out")
+        assert proctrack.expired() is False
+    finally:
+        proctrack.end()
+
+
+def test_signal_kill_does_not_need_the_tracking_lock():
+    """The signal path must finish even when the tracking lock is already held."""
+    from oh_my_grok import proctrack
+
+    proc = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    proctrack.begin()
+    proctrack.register(proc)
+    proctrack._lock.acquire()
+    try:
+        proctrack.kill_recorded()
+    finally:
+        proctrack._lock.release()
+        proctrack.end()
+    assert proc.poll() is not None
+
+
+def test_doctor_resets_proctrack_when_a_later_check_raises(omg_home, monkeypatch):
+    from oh_my_grok import cli, proctrack
+
+    def boom():
+        raise RuntimeError("boot hook failed")
+
+    monkeypatch.setattr(cli, "boot_hook_status", boom)
+    try:
+        cli.cmd_doctor(type("Args", (), {"json": True})())
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("doctor should have raised")
+    assert proctrack.active() is False
+
+
+def test_proctrack_kills_group_after_direct_child_exits(tmp_path):
+    """A grandchild must die even when the registered child has already exited."""
+    from oh_my_grok import proctrack
+
+    pidfile = tmp_path / "grandchild.pid"
+    proc = subprocess.Popen(
+        ["bash", "-c", f"sleep 30 & echo $! > {str(pidfile)!r}; exit 0"],
+        start_new_session=True)
+    proc.wait(timeout=5)
+    deadline = time.time() + 2
+    while time.time() < deadline and not pidfile.exists():
+        time.sleep(0.05)
+    grandchild = int(pidfile.read_text())
+    proctrack.begin()
+    try:
+        proctrack.register(proc)
+        proctrack.kill_all()
+    finally:
+        proctrack.end()
+    alive = True
+    deadline = time.time() + 2
+    while time.time() < deadline:
+        try:
+            os.kill(grandchild, 0)
+        except OSError:
+            alive = False
+            break
+        time.sleep(0.05)
+    assert alive is False
+
+
+def test_doctor_does_not_list_locks_after_version_check_deadline(omg_home, tmp_path, monkeypatch):
+    """Once the backup check deadline passes, doctor must not start another restic call."""
+    from oh_my_grok import cli
+
+    migrated = _run(["migrate"])
+    assert migrated.returncode == 0, migrated.stderr
+    calls = tmp_path / "restic.calls"
+    fake = tmp_path / "slow-restic"
+    fake.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys, time\n"
+        f"open({str(calls)!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
+        "if 'version' in sys.argv:\n"
+        "    time.sleep(1.5)\n"
+        "    print('restic 0.19.1')\n"
+    )
+    fake.chmod(0o755)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    policy = Path(os.environ["OMG_CONFIG_DIR"]) / "policy.json"
+    data = json.loads(policy.read_text())
+    data["features"] = {"backup": "on"}
+    data["backup_repo"] = str(repo)
+    policy.write_text(json.dumps(data))
+    monkeypatch.setenv("OMG_RESTIC_BIN", str(fake))
+    monkeypatch.setenv("OMG_RESTIC_PASSWORD", "doctor-deadline-password")
+    real_run = cli._doctor_run
+
+    def _short(deadline, fn, *, seconds=cli._DOCTOR_CHECK_SECONDS):
+        return real_run(deadline, fn, seconds=min(float(seconds), 0.3))
+
+    monkeypatch.setattr(cli, "_doctor_run", _short)
+    cli.cmd_doctor(type("Args", (), {"json": True})())
+    time.sleep(2.0)
+    text = calls.read_text() if calls.exists() else ""
+    assert "version" in text
+    assert "locks" not in text
+
+
+def test_doctor_sigterm_leaves_no_restic_survivor(omg_home, tmp_path):
+    """SIGTERM during restic version must not let the worker spawn a locks call."""
+    migrated = _run(["migrate"])
+    assert migrated.returncode == 0, migrated.stderr
+    pidfile = tmp_path / "restic.pids"
+    hang = tmp_path / "hang-restic"
+    hang.write_text(
+        "#!/usr/bin/env python3\n"
+        "import os, sys, time\n"
+        "open(" + repr(str(pidfile)) + ", 'a').write(str(os.getpid()) + ' ' + ' '.join(sys.argv[1:]) + '\\n')\n"
+        "time.sleep(30)\n"
+    )
+    hang.chmod(0o755)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    policy = Path(os.environ["OMG_CONFIG_DIR"]) / "policy.json"
+    data = json.loads(policy.read_text())
+    data["features"] = {"backup": "on"}
+    data["backup_repo"] = str(repo)
+    policy.write_text(json.dumps(data))
+    env = os.environ.copy()
+    env["OMG_RESTIC_BIN"] = str(hang)
+    env["OMG_RESTIC_PASSWORD"] = "doctor-signal-password"
+    env["OMG_WATCHDOG_AUTOSTART"] = "0"
+    proc = subprocess.Popen([OMG, "doctor", "--json"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        deadline = time.time() + 20
+        while time.time() < deadline and not pidfile.exists():
+            time.sleep(0.05)
+        assert pidfile.exists(), "hanging restic did not start"
+        proc.send_signal(signal.SIGTERM)
+        proc.wait(timeout=10)
+
+        def survivors():
+            found = []
+            for line in pidfile.read_text().splitlines():
+                pid = int(line.split()[0])
+                try:
+                    os.kill(pid, 0)
+                except OSError:
+                    continue
+                found.append(pid)
+            return found
+
+        assert survivors() == []
+        time.sleep(5)
+        assert survivors() == []
+        assert "locks" not in pidfile.read_text()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def test_doctor_sigterm_kills_restic_child_and_grandchild(omg_home, tmp_path):
+    """SIGTERM to omg doctor must not leave the restic child or its grandchild running."""
+    migrated = _run(["migrate"])
+    assert migrated.returncode == 0, migrated.stderr
+    pidfile = tmp_path / "hang.pid"
+    hang = tmp_path / "hang-restic"
+    hang.write_text(
+        "#!/usr/bin/env python3\n"
+        "import os, subprocess, time\n"
+        "child = subprocess.Popen(['sleep', '30'])\n"
+        "open(" + repr(str(pidfile)) + ", 'w').write(str(os.getpid()) + ' ' + str(child.pid))\n"
+        "time.sleep(30)\n"
+    )
+    hang.chmod(0o755)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    policy = Path(os.environ["OMG_CONFIG_DIR"]) / "policy.json"
+    data = json.loads(policy.read_text())
+    data["features"] = {"backup": "on"}
+    data["backup_repo"] = str(repo)
+    policy.write_text(json.dumps(data))
+    env = os.environ.copy()
+    env["OMG_RESTIC_BIN"] = str(hang)
+    env["OMG_WATCHDOG_AUTOSTART"] = "0"
+    proc = subprocess.Popen([OMG, "doctor", "--json"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        deadline = time.time() + 20
+        while time.time() < deadline and not pidfile.exists():
+            time.sleep(0.05)
+        assert pidfile.exists(), "hanging restic did not start"
+        child, grandchild = (int(part) for part in pidfile.read_text().split())
+        proc.send_signal(signal.SIGTERM)
+        proc.wait(timeout=10)
+        for pid in (child, grandchild):
+            alive = True
+            deadline = time.time() + 3
+            while time.time() < deadline:
+                try:
+                    os.kill(pid, 0)
+                except OSError:
+                    alive = False
+                    break
+                time.sleep(0.05)
+            assert alive is False, pid
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
 def test_doctor_timeout_kills_a_hanging_child(omg_home, tmp_path, monkeypatch):
     """A timed-out doctor check must not leave its subprocess running."""
     from oh_my_grok import cli
@@ -564,6 +979,44 @@ def test_doctor_reports_off_stale_and_alive(omg_home):
         lock.release()
         _run(["watchdog", "stop"], {"OMG_WATCHDOG_AUTOSTART": "0"})
     assert watchdog.status(paths)["alive"] is False
+
+
+def test_session_watchdog_cleanup_ignores_processes_outside_this_session(omg_home, tmp_path):
+    """A watchdog under another home is not this session's leak."""
+    import sys
+
+    conftest = sys.modules["conftest"]
+
+    started = watchdog.start()
+    try:
+        assert started.get("ok") and started.get("pid")
+        other_base = tmp_path / "other-session"
+        other_base.mkdir()
+        assert started["pid"] not in conftest._session_watchdog_leaks(set(), other_base)
+        assert started["pid"] in conftest._watchdog_pids(under=omg_home)
+    finally:
+        watchdog.stop()
+
+
+def test_serve_lock_ignores_a_live_pidfile_when_the_lock_is_free(omg_home):
+    """A live pidfile is not enough. The instance lock must actually be held."""
+    import sys
+
+    paths = get_paths()
+    paths.ensure()
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)", "watchdog", "oh_my_grok", "run"],
+        env={**os.environ, "OMG_HOME": str(paths.root)})
+    try:
+        (paths.state_dir / "watchdog").mkdir(parents=True, exist_ok=True)
+        watchdog._write_pid(paths, child.pid)
+        assert watchdog._lock_busy(paths) is False
+        held, early = watchdog._serve_lock(paths)
+        assert early is None and held is not None
+        held.release()
+    finally:
+        child.kill()
+        child.wait(timeout=5)
 
 
 def test_losing_daemon_exits_promptly_when_another_holder_owns_the_lock(omg_home):

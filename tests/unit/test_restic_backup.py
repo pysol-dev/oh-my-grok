@@ -1630,21 +1630,68 @@ def _home_files(root: Path) -> dict[str, bytes]:
     return found
 
 
+def test_concurrent_check_keeps_a_live_restore_staging_dir(omg_home):
+    """A real restore's staging directory must survive a concurrent --check sweep."""
+    from oh_my_grok import recover
+
+    staging = recover._make_check_temp("omg-restore-")
+    old = time.time() - 7200
+    os.utime(staging, (old, old))
+    try:
+        recover.sweep_stale_check_temps()
+        assert staging.is_dir()
+    finally:
+        import shutil
+        shutil.rmtree(staging, ignore_errors=True)
+        if staging in recover._CHECK_TEMPS:
+            recover._CHECK_TEMPS.remove(staging)
+
+
 def test_check_sweeps_tmp_copies_left_by_a_dead_owner(omg_home, tmp_path, monkeypatch):
     """A SIGKILL cannot run cleanup, so the next --check removes that owner's temp dirs."""
     from oh_my_grok import recover
 
     dead = tmp_path / "dead-owner"
     # PID 2**22 is above pid_max on this host only if pid_max is smaller; use a guaranteed-dead pid.
-    stale = Path("/tmp") / "omg-check-db-999999991-stale"
+    stale = Path("/tmp") / "omg-check-db-999999991-1-stale"
     if stale.exists():
         import shutil
         shutil.rmtree(stale)
     stale.mkdir()
     (stale / "marker").write_text("left by kill\n")
+    reused = Path("/tmp") / f"omg-check-db-{os.getpid()}-1-reused"
+    if reused.exists():
+        import shutil
+        shutil.rmtree(reused)
+    reused.mkdir()
+    huge = Path("/tmp") / ("omg-check-db-" + ("9" * 40) + "-1-huge")
+    if huge.exists():
+        import shutil
+        shutil.rmtree(huge)
+    huge.mkdir()
+    os.utime(huge, (time.time() - 7200, time.time() - 7200))
+    active_restore = Path("/tmp") / "omg-restore-active-legacy"
+    if active_restore.exists():
+        import shutil
+        shutil.rmtree(active_restore)
+    active_restore.mkdir()
+    os.utime(active_restore, (time.time() - 7200, time.time() - 7200))
+    legacy = Path("/tmp") / "omg-check-db-legacy"
+    if legacy.exists():
+        import shutil
+        shutil.rmtree(legacy)
+    legacy.mkdir()
+    os.utime(legacy, (time.time() - 7200, time.time() - 7200))
     recover.sweep_stale_check_temps()
     assert not stale.exists()
-    live = Path("/tmp") / f"omg-check-db-{os.getpid()}-live"
+    assert not reused.exists()
+    assert not huge.exists()
+    assert not legacy.exists()
+    assert active_restore.is_dir()
+    import shutil
+    shutil.rmtree(active_restore, ignore_errors=True)
+    start = recover._pid_starttime(os.getpid())
+    live = Path("/tmp") / f"omg-check-db-{os.getpid()}-{start}-live"
     live.mkdir()
     try:
         recover.sweep_stale_check_temps()

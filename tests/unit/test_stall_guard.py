@@ -678,6 +678,94 @@ def test_future_timestamp_is_clamped_and_does_not_stay_in_window(omg_home):
         engine.close()
 
 
+def test_delivered_clamped_future_token_does_not_realert_after_upgrade(omg_home):
+    """An old clamped future-timestamp token is the same delivered alert."""
+    transport, engine = _open_guard()
+    try:
+        future = datetime.fromtimestamp(NOW + 3600, UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        name = "live-fixture-future-upgrade.json"
+        _plant(name, _harness_body(created_at=future), NOW)
+        clamped = datetime.fromtimestamp(NOW, UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        engine.conn.execute(
+            "INSERT INTO events(ts,kind,actor,data_json) VALUES (?,?,?,?)",
+            (_iso(NOW), "stall_guard", "watchdog", json.dumps({
+                "identity": f"live_fixture_timeout:{name}",
+                "state": f"{name}:recorded:{clamped}",
+                "criterion": "live_fixture_timeout",
+                "reason": "sent",
+                "sent": True,
+                "delivered": True,
+                "shadow": False,
+                "attempts": 1,
+                "at": NOW,
+                "log": name,
+            })))
+        watchdog.tick(engine, now=NOW)
+        assert transport.n == 1
+    finally:
+        engine.close()
+
+
+def test_legacy_clamped_row_alerts_when_a_rewrite_keeps_the_mtime(omg_home):
+    """A legacy row has no content identity, so a same-mtime rewrite still alerts."""
+    transport, engine = _open_guard()
+    try:
+        future = datetime.fromtimestamp(NOW + 3600, UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        later = datetime.fromtimestamp(NOW + 7200, UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        name = "live-fixture-legacy-rewrite.json"
+        path = _plant(name, _harness_body(created_at=future), NOW)
+        clamped = datetime.fromtimestamp(NOW, UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        engine.conn.execute(
+            "INSERT INTO events(ts,kind,actor,data_json) VALUES (?,?,?,?)",
+            (_iso(NOW), "stall_guard", "watchdog", json.dumps({
+                "identity": f"live_fixture_timeout:{name}",
+                "state": f"{name}:recorded:{clamped}",
+                "criterion": "live_fixture_timeout",
+                "reason": "sent",
+                "sent": True,
+                "delivered": True,
+                "shadow": False,
+                "attempts": 1,
+                "at": NOW,
+                "log": name,
+            })))
+        path.write_text(_harness_body(created_at=later))
+        os.utime(path, (NOW, NOW))
+        watchdog.tick(engine, now=NOW)
+        assert transport.n == 1
+    finally:
+        engine.close()
+
+
+def test_clamped_migration_does_not_hide_a_rewritten_future_timeout(omg_home):
+    transport, engine = _open_guard()
+    try:
+        past = datetime.fromtimestamp(NOW - 60, UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        future = datetime.fromtimestamp(NOW + 3600, UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        name = "live-fixture-future-rewrite.json"
+        path = _plant(name, _harness_body(created_at=past), NOW - 60)
+        engine.conn.execute(
+            "INSERT INTO events(ts,kind,actor,data_json) VALUES (?,?,?,?)",
+            (_iso(NOW - 60), "stall_guard", "watchdog", json.dumps({
+                "identity": f"live_fixture_timeout:{name}",
+                "state": f"{name}:recorded:{past}",
+                "criterion": "live_fixture_timeout",
+                "reason": "sent",
+                "sent": True,
+                "delivered": True,
+                "shadow": False,
+                "attempts": 1,
+                "at": NOW - 60,
+                "log": name,
+            })))
+        path.write_text(_harness_body(created_at=future))
+        os.utime(path, (NOW, NOW))
+        watchdog.tick(engine, now=NOW)
+        assert transport.n == 1
+    finally:
+        engine.close()
+
+
 def test_future_timestamp_alerts_once_across_ticks(omg_home):
     """A future TIMEOUT timestamp must keep one dedupe key, so later ticks do not re-alert."""
     transport, engine = _open_guard()

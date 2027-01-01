@@ -654,8 +654,16 @@ def _read_some(pipe, buf: bytearray, *, limit: int | None) -> bool:
 
 def _stream(argv: list[str], env: dict[str, str], timeout: float) -> CommandResult:
     from . import proctrack
+    if proctrack.expired():
+        return CommandResult(returncode=-9, stdout="", stderr="doctor check deadline passed",
+                             efbig=False, einval=False, locked=False, timed_out=True)
     proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, start_new_session=True)
     proctrack.register(proc)
+    if proctrack.expired():
+        # Kill only this child. refuse_spawns() is reserved for the signal handler.
+        proctrack.kill_one(proc)
+        return CommandResult(returncode=-9, stdout="", stderr="doctor check deadline passed",
+                             efbig=False, einval=False, locked=False, timed_out=True)
     assert proc.stdout is not None and proc.stderr is not None
     os.set_blocking(proc.stdout.fileno(), False)
     os.set_blocking(proc.stderr.fileno(), False)
@@ -690,6 +698,7 @@ def _stream(argv: list[str], env: dict[str, str], timeout: float) -> CommandResu
             break
     stderr = err.decode("utf-8", "replace")
     stdout = out.decode("utf-8", "replace")
+    proctrack.unrecord(proc)
     return CommandResult(returncode=proc.returncode if proc.returncode is not None else -9,
                          stdout=stdout, stderr=stderr, efbig=efbig or _is_efbig(stderr),
                          einval=_is_einval(stderr), locked=proc.returncode == 11, timed_out=timed_out)
@@ -1282,8 +1291,12 @@ def doctor_report(paths: Paths | None = None, *, now: float | None = None,
             checks.append(_check("backup_repo", True, str(repo)))
             checks.append(_check("backup_files", True, "no file >= 15 MiB"))
         checks.append(_check("backup_store_size", True, f"bytes={total}"))
-        checks.append(_lock_check(paths, repo, policy, now=now, runner=runner,
-                                 timeout=DOCTOR_RESTIC_TIMEOUT))
+        from . import proctrack
+        if proctrack.expired():
+            checks.append(_check("backup_locks", True, "not read (doctor check deadline passed)", "WARN"))
+        else:
+            checks.append(_lock_check(paths, repo, policy, now=now, runner=runner,
+                                     timeout=DOCTOR_RESTIC_TIMEOUT))
     consecutive, efbig, recent_failure = _failure_view(paths)
     if recent_failure or efbig or consecutive >= 3:
         reason = "recent efbig" if efbig else "recent backup failure"

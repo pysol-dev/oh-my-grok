@@ -91,19 +91,53 @@ def _on_check_signal(signum, _frame) -> None:
     os.kill(os.getpid(), signum)
 
 
-def _check_temp_pid(name: str) -> int | None:
-    # omg-check-db-<pid>-<random>
-    parts = name.split("-")
-    for part in parts:
-        if part.isdigit():
-            return int(part)
+_LEGACY_TEMP_AGE_SECONDS = 3600.0
+
+
+def _parse_pid(text: str) -> int | None:
+    if not text.isdigit() or len(text) > 10:
+        return None
+    try:
+        pid = int(text)
+    except (ValueError, OverflowError):
+        return None
+    if pid <= 0 or pid > 2**31 - 1:
+        return None
+    return pid
+
+
+def _pid_starttime(pid: int) -> str | None:
+    try:
+        stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    close = stat_text.rfind(")")
+    fields = stat_text[close + 2:].split()
+    if len(fields) <= 19:
+        return None
+    return fields[19]
+
+
+def _check_temp_owner(name: str) -> tuple[int, str] | None:
+    """Parse ``<prefix><pid>-<starttime>-<random>``. Legacy names return None."""
+    for prefix in ("omg-check-db-", "omg-restore-", "omg-restic-cache-"):
+        if not name.startswith(prefix):
+            continue
+        parts = name[len(prefix):].split("-", 2)
+        if len(parts) < 3:
+            return None
+        pid = _parse_pid(parts[0])
+        start = parts[1]
+        if pid is None or not start.isdigit() or len(start) > 20:
+            return None
+        return pid, start
     return None
 
 
 def _pid_is_alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
-    except OSError:
+    except (OSError, OverflowError, ValueError):
         return False
     return True
 
@@ -115,24 +149,37 @@ def sweep_stale_check_temps() -> None:
         entries = list(Path("/tmp").iterdir())
     except OSError:
         return
+    now = time.time()
     for path in entries:
         if not path.name.startswith(prefixes):
             continue
         try:
             if path.is_symlink() or not path.is_dir():
                 continue
-            if path.stat().st_uid != os.getuid():
+            info = path.stat()
+            if info.st_uid != os.getuid():
                 continue
         except OSError:
             continue
-        pid = _check_temp_pid(path.name)
-        if pid is None or _pid_is_alive(pid):
+        owner = _check_temp_owner(path.name)
+        if owner is None:
+            # Restore and restic cache dirs can outlive an hour while still in use.
+            # Only age-sweep legacy check dirs, which --check does not keep that long.
+            if not path.name.startswith("omg-check-db-"):
+                continue
+            if now - info.st_mtime < _LEGACY_TEMP_AGE_SECONDS:
+                continue
+            shutil.rmtree(path, ignore_errors=True)
+            continue
+        pid, start = owner
+        if _pid_is_alive(pid) and _pid_starttime(pid) == start:
             continue
         shutil.rmtree(path, ignore_errors=True)
 
 
 def _make_check_temp(prefix: str) -> Path:
-    path = Path(tempfile.mkdtemp(prefix=f"{prefix}{os.getpid()}-", dir="/tmp"))
+    start = _pid_starttime(os.getpid()) or "0"
+    path = Path(tempfile.mkdtemp(prefix=f"{prefix}{os.getpid()}-{start}-", dir="/tmp"))
     _CHECK_TEMPS.append(path)
     return path
 
@@ -578,7 +625,7 @@ def _recover_locked(paths, repo, password, timeout, *, check, runner, now, hostn
         return EXIT_VERIFY
     if stopped is not None:
         return stopped
-    staging = _make_check_temp("omg-restore-") if check else Path(tempfile.mkdtemp(prefix="omg-restore-", dir="/tmp"))
+    staging = _make_check_temp("omg-restore-")
     try:
         listed = call_restic(paths, repo, ["snapshots", "--json"], password=password, timeout=timeout, runner=runner)
         if listed.returncode == 12:

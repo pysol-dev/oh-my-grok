@@ -141,7 +141,8 @@ def act(engine: Engine, findings: list[dict], *, now: float, wake: bool) -> dict
         if previous and previous.get("state") == finding["state"] and previous.get("delivered"):
             counts["deduped"] += 1
             continue
-        if _legacy_log_covers(previous, finding):
+        if _legacy_log_covers(previous, finding) or _clamped_future_covers(
+                previous, finding, now=now, logs_dir=engine.paths.logs_dir):
             attempts = previous.get("attempts") if previous else 0
             if isinstance(attempts, bool) or not isinstance(attempts, int):
                 attempts = 0
@@ -370,7 +371,8 @@ def _one_log(path: Path, *, root: Path, now: float, window: float) -> dict | Non
         return None
     # Content, then the filename. None means neither parsed, so the mtime is the clock
     # only when that mtime is trustworthy after a restore.
-    recorded = _recorded_clock(name, _read_clock_text(resolved))
+    clock_text = _read_clock_text(resolved)
+    recorded = _recorded_clock(name, clock_text)
     if recorded is None:
         if _mtime_untrusted(st, root):
             return None
@@ -394,10 +396,12 @@ def _one_log(path: Path, *, root: Path, now: float, window: float) -> dict | Non
     described = "live" in text.lower() or "fixture" in text.lower()
     if not named and not described:
         return None
+    import hashlib
     return {
         "identity": f"live_fixture_timeout:{name}",
         "state": state,
         "criterion": "live_fixture_timeout",
+        "content_hash": hashlib.sha256(text.encode("utf-8", "replace")).hexdigest(),
         "log": name,
     }
 
@@ -573,6 +577,44 @@ def _state_recorded_unix(state: str, name: str) -> float | None:
     return parsed.timestamp()
 
 
+def _clamped_future_covers(previous: dict[str, object] | None, finding: dict[str, object], *,
+                          now: float, logs_dir: Path | None = None) -> bool:
+    """A delivered clamped token covers the same log after the raw-time upgrade.
+
+    Older builds stored the tick time, which matches the delivery ``at``. An
+    ordinary recorded timestamp, or a log rewritten after that delivery, is a
+    new run and is not covered.
+    """
+    if not previous or not previous.get("delivered"):
+        return False
+    if finding.get("criterion") != "live_fixture_timeout":
+        return False
+    name = finding.get("log")
+    state = finding.get("state")
+    previous_state = previous.get("state")
+    if not isinstance(name, str) or not isinstance(state, str) or not isinstance(previous_state, str):
+        return False
+    recorded = _state_recorded_unix(state, name)
+    previous_recorded = _state_recorded_unix(previous_state, name)
+    sent_at = previous.get("at")
+    if recorded is None or previous_recorded is None:
+        return False
+    if isinstance(sent_at, bool) or not isinstance(sent_at, (int, float)):
+        return False
+    if recorded <= now or previous_recorded > now:
+        return False
+    if abs(previous_recorded - float(sent_at)) > 2.0:
+        return False
+    current_hash = finding.get("content_hash")
+    previous_hash = previous.get("content_hash")
+    if isinstance(previous_hash, str):
+        return previous_hash == current_hash
+    # A legacy row has no content hash, size, or delivered content token. mtime
+    # alone cannot tell an unchanged log from a rewrite that kept the mtime.
+    # Alert once rather than suppress. Residual risk: that one extra alert.
+    return False
+
+
 def _legacy_log_covers(previous: dict | None, finding: dict) -> bool:
     """A delivered mtime stamp covers this log when the recorded time is not a newer run.
 
@@ -700,7 +742,7 @@ def _record(engine: Engine, finding: dict, *, now: float, reason: str, sent: boo
         "attempts": attempts,
         "at": now,
     }
-    for field in ("status", "dispatch_id", "role", "log", "anomaly"):
+    for field in ("status", "dispatch_id", "role", "log", "anomaly", "content_hash"):
         if finding.get(field) is not None:
             fields[field] = finding[field]
     if http_status is not None:

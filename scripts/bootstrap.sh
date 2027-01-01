@@ -13,7 +13,8 @@ _omg_abs_exe() {
     */*)
       # Resolve a relative path against the caller cwd. A bare command name has
       # no slash and is looked up on PATH instead of passed through dirname.
-      resolved="$(cd "$(dirname "$candidate")" 2>/dev/null && pwd)/$(basename "$candidate")"
+      # Parameter expansion only. dirname/basename are not used before PATH is locked.
+      resolved="$(cd "${candidate%/*}" 2>/dev/null && pwd)/${candidate##*/}"
       candidate="$resolved"
       ;;
     *) return 1 ;;
